@@ -40,7 +40,9 @@ pub mod macro_data;
 pub use config_bt2::{Bt2Config, Slot, CONFIG_SIZE, SLOT_COUNT};
 pub use crc::{ansi_crc16_sh, packet_crc16};
 pub use error::Error;
-pub use firmware::{FirmwareContainer, FirmwareSection, FirmwareSectionHeader};
+pub use firmware::{
+    FirmwareContainer, FirmwareSection, FirmwareSectionHeader, UsbOtaSectionPlan,
+};
 pub use header::{CustomHeader, PacketKind, HEADER_SIZE};
 pub use input_report::InputReport;
 pub use keymap::{ButtonIndex, KeyMap};

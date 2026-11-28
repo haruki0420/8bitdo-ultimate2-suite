@@ -835,15 +835,17 @@ impl Bt2Config {
 
     /// Flag of one slot.
     ///
-    /// Firmware has been observed to store `0x20200911` / `0xFFFFFFFF`.
-    /// A non-zero value may mean valid, but the exact meaning is not
-    /// confirmed; see `docs/STRUCT_BT2_2768B.md`.
+    /// Observed hardware values include [`SLOT_FLAG_ACTIVE`],
+    /// [`SLOT_FLAG_CLEARED`], and [`SLOT_FLAG_ERASED`]. A non-zero value may
+    /// mean valid, though exact firmware semantics outside those constants
+    /// are treated as opaque; see `docs/STRUCT_BT2_2768B.md`.
     #[must_use]
     pub fn slot_flag(&self, slot: Slot) -> u32 {
         self.u32_at(OFF_SLOT_FLAGS + slot.index() * 4)
     }
 
-    /// Set a slot flag.
+    /// Set a slot flag (see [`SLOT_FLAG_ACTIVE`], [`SLOT_FLAG_CLEARED`],
+    /// [`SLOT_FLAG_ERASED`]).
     pub fn set_slot_flag(&mut self, slot: Slot, value: u32) {
         self.set_u32(OFF_SLOT_FLAGS + slot.index() * 4, value);
     }
@@ -1115,9 +1117,11 @@ impl Bt2Config {
     /// Zero-clear the 52-byte `MacroFunPro3Record` for `(slot, macro_idx)`
     /// without altering any other bytes in the 2768-byte configuration block.
     ///
-    /// Matches the official Windows tool's macro clear path, which zeroes the
-    /// 52-byte record in the configuration block and writes the config instead
-    /// of issuing `0x0104` flash sector erase.
+    /// Callers must invoke [`Self::recompute_crc`] before writing the updated
+    /// buffer to the controller. Because Windows captures (`04d_macro_ops.pcapng`)
+    /// show both config-only macro clears and `0x0104` sector erasures in
+    /// different flows, callers should also issue a flash sector erase when
+    /// required by the host flow rather than assuming `0x0104` is unnecessary.
     pub fn clear_macro(&mut self, slot: Slot, macro_idx: MacroIndex) {
         let offset = macro_record_offset(slot, macro_idx);
         self.raw[offset..offset + MACRO_RECORD_SIZE].fill(0);

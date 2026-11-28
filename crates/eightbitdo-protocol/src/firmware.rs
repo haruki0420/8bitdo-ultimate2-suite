@@ -19,6 +19,35 @@ use crate::error::Error;
 /// Size of a `.dat` section header in bytes (`0x1C`).
 pub const SECTION_HEADER_SIZE: usize = 0x1C;
 
+/// Target PID for the auxiliary MCU section (`0x6010`).
+pub const PID_UT2_BT_AUX: u32 = 0x6010;
+/// Target PID for the main Ultimate 2 Bluetooth controller section (`0x600F`).
+pub const PID_UT2_BT_MAIN: u32 = 0x600F;
+
+/// Declared `.dat` `base_addr` for the auxiliary `0x6010` section.
+pub const USB_OTA_AUX_FILE_BASE: u32 = 0x4000_4000;
+/// Wire `offset` base used when erasing/writing the auxiliary `0x6010` section over USB.
+pub const USB_OTA_AUX_WIRE_BASE: u32 = 0x4000_0000;
+/// Maximum payload length for the auxiliary `0x6010` section (`8,704` bytes).
+pub const USB_OTA_AUX_MAX_LEN: u32 = 0x2200;
+
+/// Declared `.dat` `base_addr` for the main `0x600F` section.
+pub const USB_OTA_MAIN_FILE_BASE: u32 = 0x0101_8000;
+/// Exclusive upper bound of the main `0x600F` application flash window.
+pub const USB_OTA_MAIN_FLASH_END: u32 = 0x0103_8C00;
+/// Wire `offset` base used when erasing/writing the main `0x600F` section over USB.
+pub const USB_OTA_MAIN_WIRE_BASE: u32 = 0x0000_0000;
+
+/// Validated USB OTA wire-address mapping for a `.dat` firmware section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsbOtaSectionPlan {
+    /// Base offset sent in USB Bootloader `EraseFlash` / `WriteFirmware` packets.
+    pub wire_base_addr: u32,
+    /// `true` when `WriteFirmware` ACKs echo `chunk_len = 512` at 512-byte
+    /// flash page boundaries (`0x6010` auxiliary section).
+    pub uses_page_ack_exception: bool,
+}
+
 /// 28-byte little-endian header at the start of each `.dat` section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FirmwareSectionHeader {
@@ -73,6 +102,70 @@ impl FirmwareSectionHeader {
         out[0x18..0x1C].copy_from_slice(&self.metadata[2].to_le_bytes());
         out
     }
+
+    /// Validate and map this section header to its USB OTA wire plan.
+    ///
+    /// - `pid == 0x6010`: requires `base_addr == 0x4000_4000` and
+    ///   `payload_len <= 0x2200`; maps to `wire_base_addr = 0x4000_0000` with
+    ///   `uses_page_ack_exception = true`.
+    /// - `pid == 0x600F`: requires `base_addr == 0x0101_8000` and
+    ///   `base_addr + payload_len <= 0x0103_8C00`; maps to
+    ///   `wire_base_addr = 0x0000_0000` with `uses_page_ack_exception = false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::EmptyFirmwareImage`] when `payload_len == 0`,
+    /// [`Error::RangeOutOfBounds`] when the section exceeds its target window,
+    /// or [`Error::InvalidFrame`] when `pid` or `base_addr` does not match the
+    /// documented Ultimate 2 Bluetooth layout.
+    pub fn usb_ota_plan(self) -> Result<UsbOtaSectionPlan, Error> {
+        if self.payload_len == 0 {
+            return Err(Error::EmptyFirmwareImage);
+        }
+        match self.pid {
+            PID_UT2_BT_AUX => {
+                if self.base_addr != USB_OTA_AUX_FILE_BASE {
+                    return Err(Error::InvalidFrame(
+                        "0x6010 section base_addr must be 0x4000_4000",
+                    ));
+                }
+                if self.payload_len > USB_OTA_AUX_MAX_LEN {
+                    return Err(Error::RangeOutOfBounds {
+                        offset: u64::from(self.base_addr),
+                        len: u64::from(self.payload_len),
+                        limit: u64::from(USB_OTA_AUX_FILE_BASE) + u64::from(USB_OTA_AUX_MAX_LEN),
+                    });
+                }
+                Ok(UsbOtaSectionPlan {
+                    wire_base_addr: USB_OTA_AUX_WIRE_BASE,
+                    uses_page_ack_exception: true,
+                })
+            }
+            PID_UT2_BT_MAIN => {
+                if self.base_addr != USB_OTA_MAIN_FILE_BASE {
+                    return Err(Error::InvalidFrame(
+                        "0x600F section base_addr must be 0x0101_8000",
+                    ));
+                }
+                if u64::from(self.base_addr) + u64::from(self.payload_len)
+                    > u64::from(USB_OTA_MAIN_FLASH_END)
+                {
+                    return Err(Error::RangeOutOfBounds {
+                        offset: u64::from(self.base_addr),
+                        len: u64::from(self.payload_len),
+                        limit: u64::from(USB_OTA_MAIN_FLASH_END),
+                    });
+                }
+                Ok(UsbOtaSectionPlan {
+                    wire_base_addr: USB_OTA_MAIN_WIRE_BASE,
+                    uses_page_ack_exception: false,
+                })
+            }
+            _ => Err(Error::InvalidFrame(
+                "unsupported PID for Ultimate 2 Bluetooth USB OTA",
+            )),
+        }
+    }
 }
 
 /// One parsed section inside a `.dat` firmware container.
@@ -84,6 +177,15 @@ pub struct FirmwareSection<'a> {
     pub header: FirmwareSectionHeader,
     /// Section payload slice (`header.payload_len` bytes).
     pub payload: &'a [u8],
+}
+
+impl FirmwareSection<'_> {
+    /// Validate and map this section to its USB OTA wire plan.
+    ///
+    /// Delegates to [`FirmwareSectionHeader::usb_ota_plan`].
+    pub fn usb_ota_plan(&self) -> Result<UsbOtaSectionPlan, Error> {
+        self.header.usb_ota_plan()
+    }
 }
 
 /// Parsed single- or multi-section `.dat` firmware container.
@@ -186,6 +288,26 @@ impl<'a> FirmwareContainer<'a> {
         self.sections
             .iter()
             .find(|section| section.header.pid == pid)
+    }
+
+    /// Find the unique section targeting `pid`, rejecting duplicate PIDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidFrame`] if more than one section targets `pid`.
+    pub fn find_unique_by_pid(&self, pid: u32) -> Result<Option<&FirmwareSection<'a>>, Error> {
+        let mut found = None;
+        for section in &self.sections {
+            if section.header.pid == pid {
+                if found.is_some() {
+                    return Err(Error::InvalidFrame(
+                        "duplicate firmware section PID in .dat container",
+                    ));
+                }
+                found = Some(section);
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -359,5 +481,118 @@ mod tests {
                 offset: 0x101,
             })
         );
+    }
+
+    #[test]
+    fn maps_v201_sections_to_usb_ota_plans_and_rejects_out_of_range() {
+        let s0 = FirmwareSectionHeader {
+            version: 4,
+            base_addr: 0x4000_4000,
+            payload_len: 0x2200,
+            pid: 0x6010,
+            metadata: [0x2025_0325, 0, 0],
+        };
+        let s1 = FirmwareSectionHeader {
+            version: 0xC9,
+            base_addr: 0x0101_8000,
+            payload_len: 0x20C00,
+            pid: 0x600F,
+            metadata: [0, 0, 0],
+        };
+        let mut dat = build_section(s0, 0xAA);
+        dat.extend_from_slice(&build_section(s1, 0x55));
+        let container = FirmwareContainer::parse(&dat).unwrap();
+
+        let p0 = container
+            .find_unique_by_pid(0x6010)
+            .unwrap()
+            .unwrap()
+            .usb_ota_plan()
+            .unwrap();
+        assert_eq!(
+            p0,
+            UsbOtaSectionPlan {
+                wire_base_addr: 0x4000_0000,
+                uses_page_ack_exception: true,
+            }
+        );
+
+        let p1 = container
+            .find_unique_by_pid(0x600F)
+            .unwrap()
+            .unwrap()
+            .usb_ota_plan()
+            .unwrap();
+        assert_eq!(
+            p1,
+            UsbOtaSectionPlan {
+                wire_base_addr: 0x0000_0000,
+                uses_page_ack_exception: false,
+            }
+        );
+        assert_eq!(container.find_unique_by_pid(0x6011).unwrap(), None);
+
+        // Out-of-range auxiliary payload_len (> 0x2200).
+        let bad_aux_len = FirmwareSectionHeader {
+            payload_len: 0x2201,
+            ..s0
+        };
+        assert!(matches!(
+            bad_aux_len.usb_ota_plan(),
+            Err(Error::RangeOutOfBounds { .. })
+        ));
+
+        // Wrong auxiliary base_addr.
+        let bad_aux_base = FirmwareSectionHeader {
+            base_addr: 0x4000_0000,
+            ..s0
+        };
+        assert!(matches!(
+            bad_aux_base.usb_ota_plan(),
+            Err(Error::InvalidFrame(_))
+        ));
+
+        // Out-of-range main payload_len (exceeds 0x0103_8C00).
+        let bad_main_len = FirmwareSectionHeader {
+            payload_len: 0x20C01,
+            ..s1
+        };
+        assert!(matches!(
+            bad_main_len.usb_ota_plan(),
+            Err(Error::RangeOutOfBounds { .. })
+        ));
+
+        // Wrong main base_addr and unsupported PID.
+        let bad_main_base = FirmwareSectionHeader {
+            base_addr: 0x0101_0000,
+            ..s1
+        };
+        assert!(matches!(
+            bad_main_base.usb_ota_plan(),
+            Err(Error::InvalidFrame(_))
+        ));
+        let bad_pid = FirmwareSectionHeader { pid: 0x6012, ..s1 };
+        assert!(matches!(
+            bad_pid.usb_ota_plan(),
+            Err(Error::InvalidFrame(_))
+        ));
+    }
+
+    #[test]
+    fn find_unique_by_pid_rejects_duplicate_sections() {
+        let s = FirmwareSectionHeader {
+            version: 0xC9,
+            base_addr: 0x0101_8000,
+            payload_len: 64,
+            pid: 0x600F,
+            metadata: [0; 3],
+        };
+        let mut dup = build_section(s, 0x11);
+        dup.extend_from_slice(&build_section(s, 0x22));
+        let container = FirmwareContainer::parse(&dup).unwrap();
+        assert!(matches!(
+            container.find_unique_by_pid(0x600F),
+            Err(Error::InvalidFrame(_))
+        ));
     }
 }
