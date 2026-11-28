@@ -16,24 +16,10 @@ export interface SelectProps
   hint?: string;
 }
 
-/**
- * ネイティブ `<select>`。透明地 + 1px graphite 枠 + 8px 角丸、focus で 1px chalk。
- * 開いた一覧は OS のポップアップに任せ、色は明示して文字が消えないようにする。
- */
-export function Select({
-  id,
-  label,
-  options,
-  hint,
-  className,
-  ...rest
-}: SelectProps) {
+export function Select({ id, label, options, hint, className, ...rest }: SelectProps) {
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <label
-        htmlFor={id}
-        className="font-mono text-micro tracking-meta text-smoke uppercase"
-      >
+      <label htmlFor={id} className="font-mono text-micro font-semibold text-on-surface-variant">
         {label}
       </label>
       <div className="relative">
@@ -41,7 +27,7 @@ export function Select({
           id={id}
           aria-describedby={hint === undefined ? undefined : `${id}-hint`}
           className={cn(
-            "h-control w-full appearance-none rounded-md border border-graphite bg-carbon pr-9 pl-4 text-ui text-chalk transition-colors duration-90 ease-standard hover:border-iron focus:border-chalk focus:outline-hidden disabled:cursor-not-allowed disabled:text-smoke",
+            "h-control w-full appearance-none rounded-md border border-outline bg-surface-lowest pr-9 pl-4 text-ui font-semibold text-on-surface transition-colors duration-90 ease-standard hover:border-primary focus:border-primary focus:outline-hidden disabled:cursor-not-allowed disabled:text-on-surface-variant",
             className,
           )}
           {...rest}
@@ -52,10 +38,10 @@ export function Select({
             </option>
           ))}
         </select>
-        <ChevronDownIcon className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-chalk" />
+        <ChevronDownIcon className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-on-surface" />
       </div>
       {hint !== undefined && (
-        <p id={`${id}-hint`} className="text-meta text-smoke">
+        <p id={`${id}-hint`} className="text-meta text-on-surface-variant">
           {hint}
         </p>
       )}

@@ -1,4 +1,5 @@
 import { cn } from "../lib/cn";
+import { CheckIcon } from "./icons";
 
 export interface SwitchProps {
   id: string;
@@ -8,10 +9,7 @@ export interface SwitchProps {
   disabled?: boolean;
 }
 
-/**
- * スイッチ 36×20・つまみ 16。塗りは使わず、1px 枠とつまみの位置で状態を表す。
- * 色だけに頼らないよう、右に「オン」「オフ」を mono で出す。
- */
+/** M3 スイッチ（52×32 ピル型トラック + 状態ラベル）。 */
 export function Switch({
   id,
   label,
@@ -32,22 +30,26 @@ export function Switch({
         disabled={disabled}
         onClick={() => onCheckedChange(!checked)}
         className={cn(
-          "relative h-5 w-9 shrink-0 rounded-full border transition-colors duration-160 ease-standard disabled:cursor-not-allowed",
-          checked ? "border-chalk" : "border-iron",
+          "relative inline-flex h-8 w-13 shrink-0 cursor-pointer items-center rounded-full border-2 transition-colors duration-160 ease-standard disabled:cursor-not-allowed disabled:opacity-50",
+          checked ? "border-primary bg-primary" : "border-outline bg-surface-high",
         )}
       >
         <span
           aria-hidden="true"
           className={cn(
-            "absolute top-0.5 left-0.5 size-4 rounded-full transition-transform duration-160 ease-standard",
-            checked ? "translate-x-4 bg-chalk" : "bg-iron",
+            "flex items-center justify-center rounded-full transition-all duration-160 ease-standard",
+            checked
+              ? "size-6 translate-x-5 bg-on-primary text-primary"
+              : "size-4 translate-x-1 bg-outline text-transparent",
           )}
-        />
+        >
+          {checked && <CheckIcon className="size-3.5" />}
+        </span>
       </button>
-      <span id={labelId} className="text-ui text-smoke">
+      <span id={labelId} className="text-ui text-on-surface">
         {label}
       </span>
-      <span className="font-mono text-micro tracking-meta text-smoke uppercase">
+      <span className="font-mono text-micro tracking-meta text-on-surface-variant">
         {checked ? "オン" : "オフ"}
       </span>
     </div>

@@ -10,7 +10,6 @@ export interface ToastProps {
   title: string;
   meta?: string;
   onClose: () => void;
-  /** 表示時間。既定は 4 秒、危険は 8 秒 */
   duration?: number;
 }
 
@@ -20,17 +19,7 @@ const TONE_LABEL: Record<ToastTone, string> = {
   danger: "失敗",
 };
 
-/**
- * トースト（Imported style）: carbon 地 + 1px graphite 枠 + 8px 角丸。影なし。
- * 状態は mono のラベルと文言で表し、色付きの塗りは使わない。
- */
-export function Toast({
-  tone,
-  title,
-  meta,
-  onClose,
-  duration,
-}: ToastProps) {
+export function Toast({ tone, title, meta, onClose, duration }: ToastProps) {
   const [paused, setPaused] = useState(false);
   const lifetime = duration ?? (tone === "danger" ? 8000 : 4000);
 
@@ -42,6 +31,8 @@ export function Toast({
     return () => window.clearTimeout(timer);
   }, [paused, lifetime, onClose]);
 
+  const isDanger = tone === "danger";
+
   return (
     <div
       role="status"
@@ -50,24 +41,25 @@ export function Toast({
       onMouseLeave={() => setPaused(false)}
       onFocus={() => setPaused(true)}
       onBlur={() => setPaused(false)}
-      className="toast-enter pointer-events-auto flex w-80 items-start gap-3 rounded-md border border-graphite bg-carbon px-4 py-3"
+      className={cn(
+        "toast-enter pointer-events-auto flex w-80 items-start gap-3 rounded-sm border px-4 py-3",
+        isDanger
+          ? "border-error bg-error text-on-error"
+          : "border-outline-variant bg-inverse-surface text-inverse-on-surface",
+      )}
     >
       <div className="min-w-0 flex-1">
-        <p className="font-mono text-micro tracking-meta text-smoke uppercase">
+        <p className="font-mono text-micro tracking-meta uppercase opacity-80">
           {TONE_LABEL[tone]}
         </p>
-        <p className="mt-1 text-ui text-chalk">{title}</p>
-        {meta !== undefined && (
-          <p className="mt-0.5 font-mono text-micro text-smoke">{meta}</p>
-        )}
+        <p className="mt-1 text-ui font-medium">{title}</p>
+        {meta !== undefined && <p className="mt-0.5 font-mono text-micro opacity-80">{meta}</p>}
       </div>
       <button
         type="button"
         onClick={onClose}
         aria-label="通知を閉じる"
-        className={cn(
-          "inline-flex size-8 shrink-0 items-center justify-center rounded-icon text-chalk transition-colors duration-90 ease-standard hover:bg-paper-ink",
-        )}
+        className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors duration-90 ease-standard hover:bg-surface-lowest/15"
       >
         <CloseIcon />
       </button>

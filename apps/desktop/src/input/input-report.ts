@@ -1,19 +1,13 @@
 /**
  * 入力レポート（cmd=0x0003、12 バイト）の正規化。
  *
- * 描画は SVG / 数値の両方がこの 1 か所の正規化値を使う。符号の反転もここで 1 回だけ
- * 行い、コンポーネントごとに反転しない（二重反転を防ぐ）。仕様は
- * docs/DESIGN_TAURI.md §5.6.1 / docs/PROTOCOL_SPEC.md §7.2。
+ * 実機確認済み（docs/PROTOCOL_SPEC.md §7.2）:
+ * 生値 Y は `0 = 上`, `127/128 = 中央`, `255 = 下` のため、`Y_SIGN = -1` を掛けて
+ * 「上が +1.0 / 下が -1.0」の座標系に揃える。
  */
 
-/**
- * 生値 Y の向き。中心値と `val − 127` だけが仕様で定義され、上方向が + か − かは
- * 実機で未確認のため、アダプタ層に定数として置く。
- *
- * TODO(input): 実機で 1 回だけスティックを上へ倒して確認し、この値を固定する
- * （docs/DESIGN_TAURI.md §5.6.1 / §9 の未決事項）。
- */
-export const Y_SIGN: 1 | -1 = 1;
+/** 生値 Y の向き（0=上 / 127=中央 / 255=下 → 上が +1.0 のため -1）。 */
+export const Y_SIGN: 1 | -1 = -1;
 
 /** スティックの中心生値。 */
 export const STICK_CENTER_RAW = 127;
@@ -41,7 +35,11 @@ export function normalizeAxis(raw: number): number {
 
 /** スティック 2 軸。Y は `Y_SIGN` を掛けた「上が正」の座標系で返す。 */
 export function normalizeStick(rawX: number, rawY: number): StickVector {
-  return { x: normalizeAxis(rawX), y: normalizeAxis(rawY) * Y_SIGN };
+  const rawVectorY = normalizeAxis(rawY) * Y_SIGN;
+  return {
+    x: normalizeAxis(rawX),
+    y: rawVectorY === 0 ? 0 : rawVectorY,
+  };
 }
 
 /** トリガー生値（0〜255）を 0〜1 に正規化する。 */
@@ -51,10 +49,9 @@ export function normalizeTrigger(raw: number): number {
 
 /**
  * 正規化したスティック値を、中心からの SVG オフセットに変換する。
- * SVG も画面と同じく下が +Y なので、ここで 1 回だけ符号を反転する。
+ * SVG は下が +Y なので、ここで 1 回だけ符号を反転する。
  */
 export function screenOffset(vector: StickVector, radius: number): StickVector {
-  // `-0` を残さないよう、0 はそのまま 0 にする。
   const y = vector.y === 0 ? 0 : -vector.y * radius;
   return { x: vector.x * radius, y };
 }

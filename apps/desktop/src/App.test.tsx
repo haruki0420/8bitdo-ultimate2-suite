@@ -1,12 +1,19 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import App from "./App";
+import { App } from "./App";
 
-const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
+const { invokeMock, listenMock } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+  listenMock: vi.fn(),
+}));
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: invokeMock,
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: listenMock,
 }));
 
 const NAV_LABELS = [
@@ -29,7 +36,6 @@ function openView(label: string) {
   fireEvent.click(within(nav()).getByRole("button", { name: label }));
 }
 
-/** reason が button の直後（DOM 順で後ろ）にあることを確認する。 */
 function expectRightAfter(button: HTMLElement, reason: HTMLElement) {
   expect(
     button.compareDocumentPosition(reason) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -39,10 +45,20 @@ function expectRightAfter(button: HTMLElement, reason: HTMLElement) {
 describe("App", () => {
   beforeEach(() => {
     invokeMock.mockReset();
-    invokeMock.mockResolvedValue({
-      name: "Padbench",
-      version: "0.1.0",
-      tauriVersion: "2.0.0",
+    listenMock.mockReset();
+    listenMock.mockResolvedValue(() => {});
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "app_info") {
+        return {
+          name: "Padbench",
+          version: "0.1.0",
+          tauriVersion: "2.0.0",
+        };
+      }
+      if (cmd === "ble_scan") {
+        return [{ name: "80ND", address: "AA:BB:CC:DD:EE:01", rssi: -54, isApp: true }];
+      }
+      return null;
     });
   });
 
@@ -56,9 +72,7 @@ describe("App", () => {
     );
     expect(nav()).toBeInTheDocument();
     for (const label of NAV_LABELS) {
-      expect(
-        within(nav()).getByRole("button", { name: label }),
-      ).toBeInTheDocument();
+      expect(within(nav()).getByRole("button", { name: label })).toBeInTheDocument();
     }
 
     const version = await screen.findByTestId("app-version");
@@ -77,17 +91,18 @@ describe("App", () => {
     expect(document.body.textContent ?? "").not.toMatch(EMOJI_PATTERN);
   });
 
-  it("未接続の左ナビは「未接続」だけを出し、デバイス名・MTU を出さない", () => {
+  it("未接続の左ナビは「未接続」だけを出し、デバイス名ハードコードや MTU を出さない", () => {
     render(<App />);
 
     expect(within(nav()).getByText("接続先")).toBeInTheDocument();
     expect(within(nav()).getByText("未接続")).toBeInTheDocument();
-    expect(within(nav()).queryByText("8BitDo Ultimate 2")).toBeNull();
+    expect(within(nav()).queryByText(/8BitDo Ultimate 2/)).toBeNull();
     expect(within(nav()).queryByText(/MTU/)).toBeNull();
   });
 
-  it("デバイス画面に空状態・操作・接続情報の表を出す", () => {
+  it("デバイス画面に空状態・スキャン操作・接続情報の表を出す", async () => {
     render(<App />);
+    await screen.findByTestId("app-version");
 
     expect(
       screen.getByRole("heading", { level: 1, name: "デバイス" }),
@@ -95,10 +110,7 @@ describe("App", () => {
     expect(screen.getByText("まだ接続していません。")).toBeInTheDocument();
 
     const scan = screen.getByRole("button", { name: "スキャン" });
-    const scanReason = screen.getByText("スキャンは次のフェーズで追加します。");
-    expect(scan).toBeDisabled();
-    expect(scan).toHaveAttribute("aria-describedby", scanReason.id);
-    expectRightAfter(scan, scanReason);
+    expect(scan).toBeEnabled();
 
     const connect = screen.getByRole("button", { name: "接続する" });
     const connectReason = screen.getByText("先にスキャンでデバイスを選びます。");
@@ -106,20 +118,21 @@ describe("App", () => {
     expect(connect).toHaveAttribute("aria-describedby", connectReason.id);
     expectRightAfter(connect, connectReason);
 
+    fireEvent.click(scan);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("ble_scan");
+    });
+    expect(await screen.findByText("AA:BB:CC:DD:EE:01")).toBeInTheDocument();
+
     const table = screen.getByRole("table", { name: "接続情報" });
-    expect(
-      within(table).getByRole("columnheader", { name: "項目" }),
-    ).toBeInTheDocument();
-    expect(
-      within(table).getByRole("cell", { name: "デバイス" }),
-    ).toBeInTheDocument();
-    expect(
-      within(table).getByRole("cell", { name: "バッテリー生値" }),
-    ).toBeInTheDocument();
+    expect(within(table).getByRole("columnheader", { name: "項目" })).toBeInTheDocument();
+    expect(within(table).getByRole("cell", { name: "デバイス" })).toBeInTheDocument();
+    expect(within(table).getByRole("cell", { name: "バッテリー生値 (+0x0A)" })).toBeInTheDocument();
   });
 
-  it("入力モニター画面にスティック図・トリガーバー・押下チップを出す", () => {
+  it("入力モニター画面に M3 ステージ・統一前面背面 SVG・スティック図・トリガーバーを出す", async () => {
     render(<App />);
+    await screen.findByTestId("app-version");
     openView("入力モニター");
 
     expect(
@@ -127,46 +140,47 @@ describe("App", () => {
     ).toBeInTheDocument();
 
     const stage = screen.getByTestId("input-stage");
-    // 全体が暗いため、ステージは carbon 地 + 1px graphite のパネルで表す。
-    expect(stage.className).toContain("bg-carbon");
-    expect(stage.className).toContain("border-graphite");
+    expect(stage.className).toContain("bg-stage-surface");
+    expect(stage.className).toContain("border-stage-border");
 
-    // コントローラの線画は置かず、スティック図 2 つだけを描く。
-    expect(document.querySelector('[aria-label*="コントローラの見本"]')).toBeNull();
+    const schematic = stage.querySelector('svg[viewBox="0 0 440 465"]');
+    expect(schematic).not.toBeNull();
+
     const pads = screen.getAllByTestId("stick-pad");
     expect(pads).toHaveLength(2);
     for (const pad of pads) {
-      // 外周 + 現在位置ドットの 2 円、軌跡は 1px の線 3 本（不透明度だけ変化）。
       expect(pad.querySelectorAll("circle")).toHaveLength(2);
       expect(pad.querySelectorAll("line")).toHaveLength(3);
     }
 
     expect(screen.getByText("見本の値です")).toBeInTheDocument();
-    expect(screen.getByText("0.62")).toBeInTheDocument();
-    expect(screen.getByText("0.12")).toBeInTheDocument();
-    expect(screen.getByText(/−0\.31/)).toBeInTheDocument();
-    expect(screen.getByText(/画面表示では上が正/)).toBeInTheDocument();
+    expect(screen.getByText(/0\.42/)).toBeInTheDocument();
+    expect(screen.getByText(/0\.31/)).toBeInTheDocument();
+    expect(screen.getByText(/Y 軸は上が正/)).toBeInTheDocument();
 
     const scope = within(stage as HTMLElement);
-    expect(scope.getByText("A")).toBeInTheDocument();
-    expect(scope.getByText("L1")).toBeInTheDocument();
     expect(scope.getByText("左スティック")).toBeInTheDocument();
     expect(scope.getByText("右スティック")).toBeInTheDocument();
   });
 
-  it("準備中の画面からデバイスへ戻れる", () => {
+  it("現在値画面で未接続時はデバイスへ戻れ、設定・マクロ・ログ画面に遷移できる", async () => {
     render(<App />);
+    await screen.findByTestId("app-version");
+
     openView("現在値");
-
-    expect(
-      screen.getByRole("heading", { level: 1, name: "現在値" }),
-    ).toBeInTheDocument();
-    expect(screen.getByText("この画面はまだ準備中です。")).toBeInTheDocument();
-
+    expect(screen.getByRole("heading", { level: 1, name: "現在値" })).toBeInTheDocument();
+    expect(screen.getByText("まだ現在値を読み込んでいません。")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "デバイスを開く" }));
-    expect(
-      screen.getByRole("heading", { level: 1, name: "デバイス" }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 1, name: "デバイス" })).toBeInTheDocument();
+
+    openView("設定");
+    expect(screen.getByRole("heading", { level: 1, name: "設定" })).toBeInTheDocument();
+
+    openView("マクロ");
+    expect(screen.getByRole("heading", { level: 1, name: "マクロ" })).toBeInTheDocument();
+
+    openView("ログ");
+    expect(screen.getByRole("heading", { level: 1, name: "ログ" })).toBeInTheDocument();
   });
 
   it("ライセンスのダイアログを開いて閉じられる", () => {
@@ -177,9 +191,7 @@ describe("App", () => {
     expect(dialog).toBeInTheDocument();
     expect(within(dialog).getByText("MIT OR Apache-2.0")).toBeInTheDocument();
 
-    const closeButtons = within(dialog).getAllByRole("button", {
-      name: "閉じる",
-    });
+    const closeButtons = within(dialog).getAllByRole("button", { name: "閉じる" });
     const footerClose = closeButtons.at(-1);
     if (footerClose === undefined) {
       throw new Error("閉じるボタンが見つかりません");
@@ -188,13 +200,14 @@ describe("App", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("app_info が失敗したら警告を出す", async () => {
+  it("app_info が失敗したらデモプレビューへフォールバックし警告を出す", async () => {
     invokeMock.mockRejectedValue(new Error("ipc unavailable"));
 
     render(<App />);
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Tauri ランタイム外",
+      "Rust バックエンドに接続できませんでした。",
     );
+    expect(screen.getByText("デモプレビュー")).toBeInTheDocument();
   });
 });

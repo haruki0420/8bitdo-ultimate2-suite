@@ -1,78 +1,95 @@
-/* Padbench design tokens — Imported style: Hyperstudio
+/* Padbench design tokens — Material Design 3 Light Theme (0x600F M3 UI).
  *
- * 正本: docs/design/IMPORTED_STYLE_HYPERSTUDIO.md
- *       （出典 https://styles.refero.design/style/8eb9c53e-d69c-497a-b640-610856cf3a60）
- * 出典は参考であり、Refero / Hyperstudio との提携・推奨関係はありません。
- *
- * このファイルは色・寸法・モーションの値を定義します。Tailwind の `@theme`
- * （index.css）はここで定義した変数を参照し、タイポグラフィ・角丸・ブレークポイント・
- * `--ease-standard` は index.css の `@theme` 側にあります。`src/design/tokens.ts` は
- * テストと TypeScript から同じ値を参照するための写しで、tokens.test.ts が一致を
- * 検査します。値を変えるときは 4 か所（ここ・index.css の `@theme`・tokens.ts・
- * テスト）を同時に直します。
- *
- * 概念: 「黒曜石に刻んだ青写真」。near-black のキャンバス、1px のヘアライン、
- * 白 1 色のピル、compass-gold のアイコン線。影・グラデーション・色付きの塗りはありません。
+ * 値の一元管理:
+ * - 色・寸法・モーションの実装値はここ（tokens.css）に置きます。
+ * - `src/index.css` の `@theme` が Tailwind ユーティリティへ写像します。
+ * - `src/design/tokens.ts` が TypeScript 側の写しで、`tokens.test.ts` が一致と
+ *   WCAG コントラストを検査します。
+ * 値を変更するときは `tokens.css` / `index.css` / `tokens.ts` / `tokens.test.ts` を
+ * 同時に更新してください。
  */
 
 :root {
-  color-scheme: dark;
+  color-scheme: light;
 
-  /* 色 — 11 色 + 派生 2 色。名前は Imported style の定義をそのまま使う */
-  --obsidian: #101010; /* ページ canvas */
-  --carbon: #080808; /* 最深部・ダイアログ・トースト・ステージ */
-  --graphite: #212121; /* 1px 境界線・区切り */
-  --card-slate: #3b3d45; /* カード/パネルの境界アクセント */
-  --iron: #474747; /* 二次境界・ストローク */
-  --smoke: #9c9c9c; /* 副次テキスト・キャプション・本文 */
-  --ash: #c1c1c1; /* 中間境界・三次テキスト */
-  --chalk: #f3f3f3; /* 主テキスト・見出し・本文 */
-  --signal-white: #ffffff; /* 唯一の主アクション = 白ピルの塗り */
-  --compass-gold: #6f6759; /* アイコンのストローク専用 */
-  --pulse-green: #98ff38; /* ライブ/接続中のドットと入力モニターの軌跡線専用 */
+  /* Material Design 3 Light Surface & Accent Tokens */
+  --md-primary: #2b5bb5;
+  --md-primary-hover: #1e4690;
+  --md-on-primary: #ffffff;
+  --md-primary-container: #d8e2ff;
+  --md-on-primary-container: #001a43;
+  --md-secondary: #565e71;
+  --md-secondary-container: #dbe2f9;
+  --md-on-secondary-container: #131b2c;
 
-  /* 派生: ステータスピルと選択行の地、危険の 1px 枠（色は 1 色だけ追加） */
-  --paper-ink: #1a1a1a;
-  --danger: #b42318;
-  --overlay: rgba(8, 8, 8, 0.72);
+  --md-surface: #faf9fd;
+  --md-surface-lowest: #ffffff;
+  --md-surface-low: #f4f3f7;
+  --md-surface-container: #eeedf2;
+  --md-surface-high: #e8e7ec;
+  --md-surface-highest: #e2e2e8;
 
-  /* 書体
-   * TODO(fonts): Inter / JetBrains Mono / IBM Plex Mono の woff2 サブセットは未同梱です。
-   * apps/desktop/public/fonts/ に置いたら @font-face（font-display: swap）と preload を
-   * 追加し、このスタックの先頭に実在する状態にしてください。日本語は Noto Sans JP を
-   * Inter の後ろに置きます。現状は OS フォールバックです。 */
+  --md-on-surface: #1a1b1f;
+  --md-on-surface-variant: #44474f;
+  --md-outline: #757780;
+  --md-outline-variant: #c5c6d0;
+
+  --md-error: #ba1a1a;
+  --md-error-hover: #93000a;
+  --md-on-error: #ffffff;
+  --md-error-container: #ffdad6;
+  --md-on-error-container: #410002;
+
+  --md-inverse-surface: #2f3036;
+  --md-inverse-on-surface: #f1f0f4;
+
+  /* 暗いステージ面（RGB プレビュー・コントローラ井戸・モニター用） */
+  --md-stage-surface: #1a1b1f;
+  --md-stage-well: #262830;
+  --md-stage-border: #3b3e4a;
+  --md-stage-on-surface: #f1f0f4;
+  --md-stage-muted: #c5c6d0;
+
+  /* 状態アクセント */
+  --md-live: #059669;
+  --md-stage-live: #34d399;
+  --md-warning: #8a5200;
+  --md-warning-container: #fef3c7;
+  --md-on-warning-container: #451a03;
+
+  --overlay: rgba(26, 27, 31, 0.45);
+
+  /* 書体 */
   --font-ui:
-    "Inter", "Noto Sans JP", "Noto Sans CJK JP", "Hiragino Kaku Gothic ProN",
-    "Yu Gothic UI", "Yu Gothic", system-ui, sans-serif;
+    "Noto Sans JP", "Noto Sans CJK JP", "Hiragino Kaku Gothic ProN",
+    "Yu Gothic UI", "Yu Gothic", Roboto, system-ui, sans-serif;
   --font-data:
     "JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", "Cascadia Mono",
     ui-monospace, "DejaVu Sans Mono", monospace;
 
-  /* 寸法: 200% ズームでも崩れないよう rem で持つ（52px = 3.25rem など） */
+  /* 寸法: 200% ズーム対応のため rem で持つ */
   --topbar-h: 3.25rem;
-  --nav-w: 13.5rem;
-  --rail-w: 21.5rem;
-  --rail-w-min: 20rem;
+  --nav-w: 15.5rem;
+  --rail-w: 20.5rem;
+  --rail-w-min: 19rem;
   --content-max: 75rem;
   --control-h: 2.5rem;
   --control-h-sm: 2.25rem;
   --row-h: 2.75rem;
   --row-header-h: 2.25rem;
   --tab-h: 2.5rem;
-  --nav-row-h: 2.25rem;
+  --nav-row-h: 2.5rem;
   --stage-h: 15rem;
   --stage-h-short: 12.5rem;
   --dialog-w: 30rem;
   --dialog-w-lg: 35rem;
 
-  /* モーション: 曲線は 1 本だけ（index.css の @theme の `--ease-standard`）。
-   * アニメーションはダイアログとトーストの入場だけ */
+  /* モーション */
   --dur-1: 90ms;
   --dur-2: 160ms;
   --dur-3: 240ms;
 }
 
-/* reduce-motion: 動きだけを止め、状態は残す */
 @media (prefers-reduced-motion: reduce) {
   :root {
     --dur-1: 0ms;

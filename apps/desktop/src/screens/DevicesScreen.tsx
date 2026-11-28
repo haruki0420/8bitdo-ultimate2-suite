@@ -1,76 +1,283 @@
-import { Banner, Button, EmptyState, Table } from "../components";
+import {
+  Banner,
+  BluetoothIcon,
+  Button,
+  EmptyState,
+  Table,
+  UsbIcon,
+} from "../components";
+import { TRANSPORT_META } from "../data/controller";
+import type {
+  BleScanDevice,
+  ConnectionInfo,
+  DeviceStateDto,
+  TransportKind,
+} from "../lib/connection";
 
-/** 未接続の値を表すダッシュ。 */
 const NO_VALUE = "—";
 
-interface ConnectionRow {
-  key: string;
-  label: string;
-  note: string;
-}
-
-const CONNECTION_ROWS: readonly ConnectionRow[] = [
-  { key: "device", label: "デバイス", note: "BLE / USB" },
-  { key: "address", label: "アドレス", note: "設定モード" },
-  { key: "firmware", label: "ファームウェア", note: NO_VALUE },
-  { key: "mtu", label: "MTU", note: NO_VALUE },
-  { key: "battery", label: "バッテリー生値", note: "% 未換算" },
-  { key: "rate", label: "受信レート", note: "20 ms 間隔" },
-];
-
 export interface DevicesScreenProps {
-  /** Rust バックエンド（app_info）に届かなかったときの 1 文 */
   ipcError: string | null;
+  connection: ConnectionInfo | null;
+  transport: TransportKind;
+  onChangeTransport: (tx: TransportKind) => void;
+  demoConnected: boolean;
+  onToggleDemoConnected: (connected: boolean) => void;
+  scanDevices: BleScanDevice[];
+  scanning: boolean;
+  connectingAddress: string | null;
+  readingState: boolean;
+  actionError: string | null;
+  deviceState: DeviceStateDto | null;
+  batteryRaw: number | null;
+  onScan: () => void;
+  onConnect: (address: string) => void;
+  onDisconnect: () => void;
+  onReadState: () => void;
 }
 
-/**
- * デバイス画面（未接続）。空状態 + スキャン / 接続の操作 + 接続情報の表。
- * 主アクション（白ピル）は 1 画面に 1 つだけ置く。
- */
-export function DevicesScreen({ ipcError }: DevicesScreenProps) {
+export function DevicesScreen({
+  ipcError,
+  connection,
+  transport,
+  onChangeTransport,
+  demoConnected,
+  onToggleDemoConnected,
+  scanDevices,
+  scanning,
+  connectingAddress,
+  readingState,
+  actionError,
+  deviceState,
+  batteryRaw,
+  onScan,
+  onConnect,
+  onDisconnect,
+  onReadState,
+}: DevicesScreenProps) {
+  const isPreview = ipcError !== null;
+  const txMeta = TRANSPORT_META[transport];
+
+  const rows = [
+    {
+      key: "device",
+      label: "デバイス",
+      value: connection?.name ?? NO_VALUE,
+      note: "BLE / USB",
+    },
+    {
+      key: "address",
+      label: "アドレス",
+      value: connection?.address ?? NO_VALUE,
+      note: "設定モード",
+    },
+    {
+      key: "firmware",
+      label: "ファームウェア",
+      value: deviceState?.version.formatted ?? (isPreview && demoConnected ? "v2.00 (0xC8)" : NO_VALUE),
+      note: "ReadVersion (0x000B)",
+    },
+    {
+      key: "mtu",
+      label: "MTU",
+      value: connection ? String(connection.mtu) : NO_VALUE,
+      note: txMeta.endpointText,
+    },
+    {
+      key: "transport",
+      label: "接続経路",
+      value: connection ? txMeta.connText : NO_VALUE,
+      note: txMeta.pidText,
+    },
+    {
+      key: "save",
+      label: "Save サブコマンド",
+      value: `cmd=0x0006 / subcmd=${txMeta.saveSubcmd}`,
+      note: `${txMeta.configReadChunk} / ${txMeta.configWriteChunk}`,
+    },
+    ...(txMeta.showBattery
+      ? [
+          {
+            key: "battery",
+            label: "バッテリー生値 (+0x0A)",
+            value: batteryRaw !== null ? String(batteryRaw) : NO_VALUE,
+            note: "% 未換算（USB 有線時は非表示）",
+          },
+        ]
+      : []),
+    {
+      key: "rate",
+      label: "受信レート",
+      value: "20 ms 間隔",
+      note: "cmd=0x0003 入力レポート",
+    },
+  ];
+
   return (
-    <div>
-      <h1 className="text-display tracking-display text-balance text-chalk">
-        デバイス
-      </h1>
-      <p className="mt-3 mb-6 max-w-prose text-body text-smoke text-pretty">
-        コントローラを設定モードにして接続します。接続すると現在値を読み込みます。
-      </p>
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-display font-normal tracking-display text-on-surface text-balance">
+          デバイス
+        </h1>
+        <p className="mt-2 max-w-prose text-body text-on-surface-variant text-pretty">
+          コントローラを設定モードにして接続します。接続するとバージョンと 2768 バイトの現在値を読み込みます。
+        </p>
+      </div>
 
       {ipcError !== null && (
-        <div className="mb-6">
-          <Banner tone="danger" title="Rust バックエンドに接続できませんでした。">
-            {ipcError}
-          </Banner>
-        </div>
+        <Banner tone="danger" title="Rust バックエンドに接続できませんでした。">
+          <p>{ipcError}</p>
+          <p className="mt-1">
+            現在はブラウザ単体向けのデモプレビュー表示に切り替えています（実機 BLE 通信は行いません）。
+          </p>
+        </Banner>
       )}
 
-      <EmptyState
-        message="まだ接続していません。"
-        instruction="コントローラを設定モードにしてから接続します。"
-        action={
-          <Button
-            disabled
-            disabledReason="スキャンは次のフェーズで追加します。"
-          >
-            スキャン
-          </Button>
-        }
-      />
+      {actionError !== null && (
+        <Banner tone="danger" title="BLE 操作に失敗しました。">
+          {actionError}
+        </Banner>
+      )}
 
-      <section className="mt-10" aria-labelledby="connection-info-title">
-        <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
-          <h2 id="connection-info-title" className="text-subheading text-chalk">
+      {isPreview && (
+        <section
+          aria-label="デモプレビュー切替"
+          className="rounded-xl border border-surface-highest bg-surface-low p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-ui font-semibold text-on-surface">
+                デモプレビュー切替（Tauri 外専用）
+              </h2>
+              <p className="mt-0.5 text-meta text-on-surface-variant">
+                2026-11-29 仕様の BLE / USB 有線（バッテリー非表示・USB 限定 OTA）/ 2.4G ドングル表示を確認できます。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-full border border-outline-variant bg-surface-lowest p-0.5">
+                {(["ble", "usb", "dongle"] as const).map((kind) => (
+                  <button
+                    key={kind}
+                    type="button"
+                    onClick={() => onChangeTransport(kind)}
+                    className={`cursor-pointer rounded-full px-3 py-1 text-meta font-semibold transition-colors ${
+                      transport === kind
+                        ? "bg-primary text-on-primary"
+                        : "text-on-surface-variant hover:text-on-surface"
+                    }`}
+                  >
+                    {TRANSPORT_META[kind].shortLabel}
+                  </button>
+                ))}
+              </div>
+              <Button
+                size="sm"
+                variant={demoConnected ? "danger" : "tonal"}
+                onClick={() => onToggleDemoConnected(!demoConnected)}
+              >
+                {demoConnected ? "プレビュー切断" : "プレビュー接続"}
+              </Button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {!isPreview && connection === null && (
+        <EmptyState
+          message="まだ接続していません。"
+          instruction={txMeta.disconnectGuide}
+          action={
+            <Button onClick={onScan} loading={scanning}>
+              <BluetoothIcon />
+              <span>スキャン</span>
+            </Button>
+          }
+        />
+      )}
+
+      {!isPreview && connection !== null && (
+        <section className="rounded-xl border border-surface-highest bg-surface-lowest p-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-subheading font-medium text-on-surface">{connection.name}</h2>
+              <p className="mt-1 font-mono text-meta text-on-surface-variant">
+                {connection.address} / MTU {connection.mtu}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button onClick={onReadState} loading={readingState}>
+                現在値を読み込む
+              </Button>
+              <Button variant="danger" onClick={onDisconnect}>
+                切断する
+              </Button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {!isPreview && connection === null && (
+        <section aria-labelledby="scan-results-title" className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 id="scan-results-title" className="text-subheading font-medium text-on-surface">
+              見つかった BLE デバイス（80ND）
+            </h2>
+            <Button variant="secondary" size="sm" onClick={onScan} loading={scanning}>
+              再スキャン
+            </Button>
+          </div>
+          <Table
+            ariaLabel="スキャン結果"
+            loading={scanning}
+            columns={[
+              { key: "name", label: "デバイス名" },
+              { key: "address", label: "アドレス", mono: true },
+              { key: "rssi", label: "RSSI", mono: true, align: "end" },
+              { key: "action", label: "操作", align: "end" },
+            ]}
+            rows={scanDevices.map((dev) => ({
+              key: dev.address,
+              cells: {
+                name: <span className="font-medium text-on-surface">{dev.name}</span>,
+                address: dev.address,
+                rssi: dev.rssi !== null ? `${dev.rssi} dBm` : NO_VALUE,
+                action: (
+                  <Button
+                    size="sm"
+                    variant="tonal"
+                    loading={connectingAddress === dev.address}
+                    disabled={connectingAddress !== null && connectingAddress !== dev.address}
+                    onClick={() => onConnect(dev.address)}
+                  >
+                    接続する
+                  </Button>
+                ),
+              },
+            }))}
+            empty={
+              <span>
+                まだデバイスが見つかっていません。コントローラを BLE 設定モード（80ND）にして「スキャン」を押してください。
+              </span>
+            }
+          />
+        </section>
+      )}
+
+      <section aria-labelledby="connection-info-title" className="space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <h2 id="connection-info-title" className="text-subheading font-medium text-on-surface">
             接続情報
           </h2>
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled
-            disabledReason="先にスキャンでデバイスを選びます。"
-          >
-            接続する
-          </Button>
+          {!isPreview && connection === null && scanDevices.length === 0 && (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled
+              disabledReason="先にスキャンでデバイスを選びます。"
+            >
+              接続する
+            </Button>
+          )}
         </div>
 
         <Table
@@ -80,20 +287,64 @@ export function DevicesScreen({ ipcError }: DevicesScreenProps) {
             { key: "value", label: "値", mono: true },
             { key: "note", label: "補足", lowPriority: true },
           ]}
-          rows={CONNECTION_ROWS.map((row) => ({
+          rows={rows.map((row) => ({
             key: row.key,
             cells: {
               item: row.label,
-              value: <span className="font-mono text-meta text-ash">{NO_VALUE}</span>,
-              note: <span className="font-mono text-micro text-smoke">{row.note}</span>,
+              value: <span className="font-mono text-meta text-on-surface">{row.value}</span>,
+              note: <span className="font-mono text-micro text-on-surface-variant">{row.note}</span>,
             },
           }))}
           empty={<span>接続すると値が入ります。</span>}
         />
 
-        <p className="mt-3 text-meta text-smoke">
+        <p className="text-meta text-on-surface-variant">
           接続すると現在値（設定 2768 バイト）を読み込みます。
         </p>
+      </section>
+
+      {/* 2026-11-29 仕様準拠: BLE / USB / 2.4G と USB 限定 2 セクション OTA 案内 */}
+      <section aria-labelledby="transport-spec-title" className="space-y-3">
+        <h2 id="transport-spec-title" className="text-subheading font-medium text-on-surface">
+          接続方式とファームウェア更新の方針（2026-11-29 仕様）
+        </h2>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          {(["ble", "usb", "dongle"] as const).map((kind) => {
+            const meta = TRANSPORT_META[kind];
+            const active = transport === kind;
+            return (
+              <div
+                key={kind}
+                className={`rounded-xl border p-4 ${
+                  active
+                    ? "border-primary bg-primary-container/35"
+                    : "border-surface-highest bg-surface-lowest"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-ui font-semibold text-on-surface">
+                    {kind === "ble" ? <BluetoothIcon /> : <UsbIcon />}
+                    <span>{meta.shortLabel}</span>
+                  </span>
+                  <span className="rounded-xs bg-surface-container px-2 py-0.5 font-mono text-micro text-on-surface-variant">
+                    Save {meta.saveSubcmd}
+                  </span>
+                </div>
+                <p className="mt-2 font-mono text-micro text-on-surface-variant">{meta.pidText}</p>
+                <p className="mt-1 text-meta text-on-surface-variant">
+                  {meta.showBattery
+                    ? "バッテリー生値 (+0x0A) を表示します。"
+                    : "USB 有線時はバッテリー表示を非表示にします。"}
+                </p>
+                <p className="mt-1 text-meta text-on-surface-variant">
+                  {meta.otaAllowed
+                    ? "ファームウェア更新（2 セクション .dat）は P3c / Phase 4 で USB 直結のみ対応予定です。"
+                    : "BLE / 2.4G 経由のファームウェア更新は不可です（USB 直結限定）。"}
+                </p>
+              </div>
+            );
+          })}
+        </div>
       </section>
     </div>
   );

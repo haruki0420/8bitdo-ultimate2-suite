@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
 
-/**
- * アプリ名は 3 か所に書かれている（Rust の `APP_NAME`、`tauri.conf.json` の
- * `productName` とウィンドウタイトル、上部バーのワードマーク）。コードから
- * 単一ソースにできないため、少なくとも一致をテストで固定する。
- */
 const RAW = import.meta.glob(
   [
     "../src-tauri/tauri.conf.json",
@@ -35,7 +30,6 @@ describe("アプリ名の三重管理", () => {
   it("productName / APP_NAME / 上部バーが同じ", () => {
     expect(RUST_APP_NAME).toBeDefined();
     expect(CONF.productName).toBe(RUST_APP_NAME);
-    // ワードマークは `{APP_NAME}</span>` の形で置く。
     expect(TOP_BAR).toContain(`>${CONF.productName}</span>`);
   });
 
@@ -44,9 +38,8 @@ describe("アプリ名の三重管理", () => {
     expect(CONF.app.windows[0]?.title).toBe(CONF.productName);
   });
 
-  it("上部バーは開発版であることを示し、未実装の能力を名乗らない", () => {
-    // 画面骨格の段階であることを常設で示す（P3 の書き込み対応版の副題はまだ出さない）。
-    expect(TOP_BAR).toContain("開発版（画面骨格）");
+  it("上部バーは読み取り専用であることを示し、未実装の能力を名乗らない", () => {
+    expect(TOP_BAR).toContain("開発版（読み取り専用）");
     expect(TOP_BAR).not.toMatch(/>\s*書き込み対応版\s*</);
   });
 });
