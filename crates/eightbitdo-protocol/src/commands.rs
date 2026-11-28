@@ -45,8 +45,16 @@ pub mod cmd {
     pub const ALLOW_CONFIG_DONE: u16 = 0x0012;
     /// Windows USB start-configuration handshake.
     pub const START_CONFIG: u16 = 0x0013;
+    /// Synchronize / prepare a configuration session (`0x0014`).
+    pub const SYNC_CONFIG_SESSION: u16 = 0x0014;
     /// Switch the active profile slot.
     pub const WRITE_SLOT: u16 = 0x0015;
+    /// Immediately switch the active RGB lighting theme (`subcmd = theme_id`).
+    pub const WRITE_RGB_THEME: u16 = 0x0040;
+    /// Read the active RGB lighting theme ID.
+    pub const READ_RGB_THEME: u16 = 0x0041;
+    /// Query device firmware version and internal PID over USB / 2.4G (`0x0100`).
+    pub const QUERY_DEVICE_INFO: u16 = 0x0100;
     /// Read macro steps.
     pub const READ_MACRO: u16 = 0x0102;
     /// Write macro steps.
@@ -196,6 +204,26 @@ impl Request {
     /// Encode for an App Mode USB HID write (65 bytes).
     pub fn encode_usb_app(&self) -> Result<[u8; USB_REPORT_SIZE], Error> {
         header::encode_usb_app(&self.header, &self.payload)
+    }
+
+    /// Encode for a Bootloader USB HID write (`[0x81, 0x05]`, 65 bytes).
+    pub fn encode_usb_boot(&self) -> Result<[u8; USB_REPORT_SIZE], Error> {
+        header::encode_usb_boot(&self.header, &self.payload)
+    }
+
+    /// Encode a payload-less Bootloader request as a 65-byte USB HID report
+    /// (`[0x81, 0x05]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnexpectedPayload`] when a payload is attached.
+    pub fn encode_usb_boot_payloadless(&self) -> Result<[u8; USB_REPORT_SIZE], Error> {
+        if !self.payload.is_empty() {
+            return Err(Error::UnexpectedPayload {
+                actual: self.payload.len(),
+            });
+        }
+        Ok(header::encode_usb_boot_payloadless(&self.header))
     }
 
     /// Validate the shape accepted by the payload-less encoders.
@@ -535,6 +563,30 @@ pub fn set_config_state(state: u16) -> Request {
 #[must_use]
 pub fn start_config() -> Request {
     Request::new(cmd::START_CONFIG, 0, 0, 0)
+}
+
+/// Synchronize / prepare a configuration session (`cmd 0x0014`).
+#[must_use]
+pub fn sync_config_session() -> Request {
+    Request::new(cmd::SYNC_CONFIG_SESSION, 0, 0, 0)
+}
+
+/// Immediately switch the active RGB lighting theme (`cmd 0x0040`).
+#[must_use]
+pub fn write_rgb_theme(theme_id: u16) -> Request {
+    Request::new(cmd::WRITE_RGB_THEME, theme_id, 0, 0)
+}
+
+/// Read the active RGB lighting theme ID (`cmd 0x0041`).
+#[must_use]
+pub fn read_rgb_theme() -> Request {
+    Request::new(cmd::READ_RGB_THEME, 0, 0, 0)
+}
+
+/// Query device firmware version and internal PID over USB / 2.4G (`cmd 0x0100`).
+#[must_use]
+pub fn query_device_info() -> Request {
+    Request::new(cmd::QUERY_DEVICE_INFO, 0, 0, 0)
 }
 
 /// Switch the active profile slot.
@@ -889,10 +941,19 @@ pub mod boot {
     pub const CMD_READ_VERSION: u16 = 0x0005;
     /// Jump to the application.
     pub const CMD_JUMP_APP: u16 = 0x0006;
+    /// Reset / reboot out of USB Bootloader mode (`0x0007`).
+    pub const CMD_RESET: u16 = 0x0007;
     /// Read the internal PID.
     pub const CMD_READ_PID: u16 = 0x0008;
+    /// Read auxiliary bootloader version and PID (`0x00C1`).
+    pub const CMD_READ_AUX_BOOT_INFO: u16 = 0x00C1;
+    /// Read existing flash sector CRC (`0x00C3`).
+    pub const CMD_READ_SECTOR_CRC: u16 = 0x00C3;
     /// Write the 24-byte image header.
     pub const CMD_WRITE_VERSION: u16 = 0x00C4;
+
+    /// Sub-command for [`CMD_READ_AUX_BOOT_INFO`] (`0x8000`).
+    pub const SUBCMD_READ_AUX_BOOT_INFO: u16 = 0x8000;
 
     /// Address used by `WriteFirmwareVersion` and `readVersionInBoot` for
     /// `gamepad_type == 1` (Ultimate 2 Bluetooth).
@@ -1122,6 +1183,138 @@ pub mod boot {
     #[must_use]
     pub fn jump_app() -> Request {
         Request::new(CMD_JUMP_APP, 0, 0, APP_ENTRY_ADDR)
+    }
+
+    /// Read auxiliary bootloader version and target PID (`cmd 0x00C1`, `subcmd 0x8000`).
+    #[must_use]
+    pub fn read_aux_boot_info() -> Request {
+        Request::new(CMD_READ_AUX_BOOT_INFO, SUBCMD_READ_AUX_BOOT_INFO, 0, 0)
+    }
+
+    /// Query the CRC of an existing flash sector (`cmd 0x00C3`).
+    ///
+    /// Carries a 12-byte `<sector_offset, sector_len, sector_len>` payload
+    /// protected by CRC-16/MODBUS.
+    #[must_use]
+    pub fn read_sector_crc(sector_offset: u32, sector_len: u32) -> Request {
+        let mut payload = [0u8; 12];
+        payload[0..4].copy_from_slice(&sector_offset.to_le_bytes());
+        payload[4..8].copy_from_slice(&sector_len.to_le_bytes());
+        payload[8..12].copy_from_slice(&sector_len.to_le_bytes());
+        Request::new(CMD_READ_SECTOR_CRC, 0, 0x0C, 0).with_crc_payload(&payload)
+    }
+
+    /// Erase a USB bootloader flash range (`cmd 0x0004`, `total_len = len`, `offset = addr`).
+    ///
+    /// Section 1 erases 4 KB (`0x1000`) sectors at image-relative offsets;
+    /// Section 0 erases `0x2200` bytes at `0x4000_0000`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::EmptyFirmwareImage`] when `len == 0`,
+    /// [`crate::error::Error::UnalignedAddress`] when `addr` is not 4 KB aligned,
+    /// or [`crate::error::Error::AddressOverflow`] when `addr + len` exceeds `u32::MAX + 1`.
+    pub fn usb_erase_flash(addr: u32, len: u32) -> Result<Request, crate::error::Error> {
+        if len == 0 {
+            return Err(crate::error::Error::EmptyFirmwareImage);
+        }
+        if addr % SECTOR_SIZE != 0 {
+            return Err(crate::error::Error::UnalignedAddress {
+                address: addr,
+                alignment: SECTOR_SIZE,
+            });
+        }
+        if u64::from(addr) + u64::from(len) > u64::from(u32::MAX) + 1 {
+            return Err(crate::error::Error::AddressOverflow {
+                base: addr,
+                offset: u64::from(len),
+            });
+        }
+        Ok(Request::new(CMD_ERASE_FLASH, 0, len, addr))
+    }
+
+    /// Write one USB bootloader firmware chunk (1..=46 bytes) with CRC-16/MODBUS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::EmptyPayload`] when `chunk` is empty,
+    /// [`crate::error::Error::PayloadTooLarge`] when `chunk.len()` exceeds
+    /// [`crate::header::USB_BOOT_MAX_PAYLOAD`] (`0x2E` = 46 bytes),
+    /// [`crate::error::Error::EmptyFirmwareImage`] when `image_len == 0`, or
+    /// [`crate::error::Error::AddressOverflow`] when `addr + chunk.len()` exceeds
+    /// `u32::MAX + 1`.
+    pub fn usb_write_firmware_chunk(
+        addr: u32,
+        image_len: u32,
+        chunk: &[u8],
+    ) -> Result<Request, crate::error::Error> {
+        if chunk.is_empty() {
+            return Err(crate::error::Error::EmptyPayload);
+        }
+        if chunk.len() > crate::header::USB_BOOT_MAX_PAYLOAD {
+            return Err(crate::error::Error::PayloadTooLarge {
+                max: crate::header::USB_BOOT_MAX_PAYLOAD,
+                actual: chunk.len(),
+            });
+        }
+        if image_len == 0 {
+            return Err(crate::error::Error::EmptyFirmwareImage);
+        }
+        if u64::from(addr) + chunk.len() as u64 > u64::from(u32::MAX) + 1 {
+            return Err(crate::error::Error::AddressOverflow {
+                base: addr,
+                offset: chunk.len() as u64,
+            });
+        }
+        Ok(Request::new(CMD_WRITE_FIRMWARE, 0, image_len, addr).with_crc_payload(chunk))
+    }
+
+    /// Split a firmware image or sector slice into USB bootloader write chunks
+    /// of up to [`crate::header::USB_BOOT_MAX_PAYLOAD`] (46) bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::EmptyFirmwareImage`] when `image` or
+    /// `image_len` is empty, or [`crate::error::Error::AddressOverflow`] when
+    /// any chunk overflows `u32`.
+    pub fn usb_write_firmware_packets(
+        addr: u32,
+        image_len: u32,
+        image: &[u8],
+    ) -> Result<Vec<Request>, crate::error::Error> {
+        if image.is_empty() || image_len == 0 {
+            return Err(crate::error::Error::EmptyFirmwareImage);
+        }
+        image
+            .chunks(crate::header::USB_BOOT_MAX_PAYLOAD)
+            .enumerate()
+            .map(|(i, chunk)| {
+                let offset = i as u64 * crate::header::USB_BOOT_MAX_PAYLOAD as u64;
+                let offset_u32 = u32::try_from(offset)
+                    .map_err(|_| crate::error::Error::AddressOverflow { base: addr, offset })?;
+                let chunk_addr = addr
+                    .checked_add(offset_u32)
+                    .ok_or(crate::error::Error::AddressOverflow { base: addr, offset })?;
+                usb_write_firmware_chunk(chunk_addr, image_len, chunk)
+            })
+            .collect()
+    }
+
+    /// Write the 8-byte USB bootloader version commit (`cmd 0x00C4`,
+    /// `<u32 image_len, u32 version>` + CRC-16/MODBUS).
+    #[must_use]
+    pub fn usb_write_version(image_len: u32, version: u32) -> Request {
+        let mut payload = [0u8; 8];
+        payload[0..4].copy_from_slice(&image_len.to_le_bytes());
+        payload[4..8].copy_from_slice(&version.to_le_bytes());
+        Request::new(CMD_WRITE_VERSION, 0, 8, 0).with_crc_payload(&payload)
+    }
+
+    /// Reset / reboot after USB bootloader flashing (`cmd 0x0007`,
+    /// `chunk_len = 8`, `total_len = 8`, `crc16 = 0`, 8-byte zero payload).
+    #[must_use]
+    pub fn usb_boot_reset() -> Request {
+        Request::new(CMD_RESET, 0, 8, 0).with_payload(&[0u8; 8])
     }
 
     /// Convenience: encode a bootloader request with the `0x05` prefix.
@@ -2009,5 +2202,156 @@ mod tests {
         assert_eq!(request.header.offset, 0x0101_8000);
         let bytes = boot::encode(&request).unwrap();
         assert_eq!(bytes[0], 0x05);
+    }
+
+    #[test]
+    fn win_usb_app_commands_match_spec() {
+        let sync = sync_config_session();
+        assert_eq!(sync.header.cmd, cmd::SYNC_CONFIG_SESSION);
+        assert_eq!(sync.header.cmd, 0x0014);
+        assert_eq!(sync.header.subcmd, 0);
+        assert_eq!(sync.header.total_len, 0);
+
+        let write_theme = write_rgb_theme(0x04);
+        assert_eq!(write_theme.header.cmd, cmd::WRITE_RGB_THEME);
+        assert_eq!(write_theme.header.cmd, 0x0040);
+        assert_eq!(write_theme.header.subcmd, 0x04);
+
+        let read_theme = read_rgb_theme();
+        assert_eq!(read_theme.header.cmd, cmd::READ_RGB_THEME);
+        assert_eq!(read_theme.header.cmd, 0x0041);
+        assert_eq!(read_theme.header.subcmd, 0);
+
+        let info = query_device_info();
+        assert_eq!(info.header.cmd, cmd::QUERY_DEVICE_INFO);
+        assert_eq!(info.header.cmd, 0x0100);
+        assert_eq!(info.header.subcmd, 0);
+        let report = info.encode_usb_app().unwrap();
+        assert_eq!(&report[0..2], &[0x81, 0x04]);
+    }
+
+    #[test]
+    fn usb_boot_golden_vectors_match_v201_pcapng() {
+        // 1. read_sector_crc(0, 0x1000) -> 12B <0, 0x1000, 0x1000>, crc16 = 0x0674
+        let crc_req = boot::read_sector_crc(0, 0x1000);
+        assert_eq!(crc_req.header.cmd, boot::CMD_READ_SECTOR_CRC);
+        assert_eq!(crc_req.header.cmd, 0x00C3);
+        assert_eq!(crc_req.header.subcmd, 0);
+        assert_eq!(crc_req.header.chunk_len, 12);
+        assert_eq!(crc_req.header.total_len, 12);
+        assert_eq!(crc_req.header.offset, 0);
+        assert_eq!(crc_req.header.crc16, 0x0674);
+        assert_eq!(
+            crc_req.payload,
+            [
+                0x00, 0x00, 0x00, 0x00, // sector_off = 0
+                0x00, 0x10, 0x00, 0x00, // len1 = 0x1000
+                0x00, 0x10, 0x00, 0x00, // len2 = 0x1000
+            ]
+        );
+        let crc_report = crc_req.encode_usb_boot().unwrap();
+        assert_eq!(&crc_report[0..2], &[0x81, 0x05]);
+        assert_eq!(&crc_report[18..30], crc_req.payload.as_slice());
+
+        // 2. usb_write_version(0x0002_0C00, 0xC9) -> 8B <0x20C00, 0xC9>, crc16 = 0x75B2
+        let ver_req = boot::usb_write_version(0x0002_0C00, 0xC9);
+        assert_eq!(ver_req.header.cmd, boot::CMD_WRITE_VERSION);
+        assert_eq!(ver_req.header.cmd, 0x00C4);
+        assert_eq!(ver_req.header.subcmd, 0);
+        assert_eq!(ver_req.header.chunk_len, 8);
+        assert_eq!(ver_req.header.total_len, 8);
+        assert_eq!(ver_req.header.offset, 0);
+        assert_eq!(ver_req.header.crc16, 0x75B2);
+        assert_eq!(
+            ver_req.payload,
+            [
+                0x00, 0x0C, 0x02, 0x00, // image_len = 0x00020C00
+                0xC9, 0x00, 0x00, 0x00, // version = 0xC9 (201 = v2.01)
+            ]
+        );
+        let ver_report = ver_req.encode_usb_boot().unwrap();
+        assert_eq!(&ver_report[0..2], &[0x81, 0x05]);
+        assert_eq!(&ver_report[18..26], ver_req.payload.as_slice());
+
+        // 3. usb_boot_reset -> cmd=0x0007, chunk_len=8, total_len=8, crc=0, 8B zero
+        let reset_req = boot::usb_boot_reset();
+        assert_eq!(reset_req.header.cmd, boot::CMD_RESET);
+        assert_eq!(reset_req.header.cmd, 0x0007);
+        assert_eq!(reset_req.header.subcmd, 0);
+        assert_eq!(reset_req.header.chunk_len, 8);
+        assert_eq!(reset_req.header.total_len, 8);
+        assert_eq!(reset_req.header.crc16, 0);
+        assert_eq!(reset_req.header.offset, 0);
+        assert_eq!(reset_req.payload, [0u8; 8]);
+        let reset_report = reset_req.encode_usb_boot().unwrap();
+        assert_eq!(&reset_report[0..2], &[0x81, 0x05]);
+        assert_eq!(
+            &reset_report[2..18],
+            &[
+                0x07, 0x00, // cmd = 0x0007
+                0x00, 0x00, // subcmd = 0
+                0x08, 0x00, // chunk_len = 8
+                0x00, 0x00, // crc16 = 0
+                0x08, 0x00, 0x00, 0x00, // total_len = 8
+                0x00, 0x00, 0x00, 0x00, // offset = 0
+            ]
+        );
+        assert!(reset_report[18..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn usb_boot_aux_erase_and_chunk_helpers() {
+        let aux = boot::read_aux_boot_info();
+        assert_eq!(aux.header.cmd, 0x00C1);
+        assert_eq!(aux.header.subcmd, 0x8000);
+        assert_eq!(aux.header.chunk_len, 0);
+        assert_eq!(aux.header.total_len, 0);
+        let aux_report = aux.encode_usb_boot_payloadless().unwrap();
+        assert_eq!(&aux_report[0..2], &[0x81, 0x05]);
+
+        let erase_s1 = boot::usb_erase_flash(0x1000, 0x1000).unwrap();
+        assert_eq!(erase_s1.header.cmd, 0x0004);
+        assert_eq!(erase_s1.header.total_len, 0x1000);
+        assert_eq!(erase_s1.header.offset, 0x1000);
+
+        let erase_s0 = boot::usb_erase_flash(0x4000_0000, 0x2200).unwrap();
+        assert_eq!(erase_s0.header.total_len, 0x2200);
+        assert_eq!(erase_s0.header.offset, 0x4000_0000);
+
+        assert!(matches!(
+            boot::usb_erase_flash(0, 0),
+            Err(Error::EmptyFirmwareImage)
+        ));
+        assert!(matches!(
+            boot::usb_erase_flash(0x0001, 0x1000),
+            Err(Error::UnalignedAddress { .. })
+        ));
+        assert!(matches!(
+            boot::usb_erase_flash(0xFFFF_F000, 0x2000),
+            Err(Error::AddressOverflow { .. })
+        ));
+
+        // 4096-byte sector splits into 89 * 46 + 2 = 90 USB boot packets.
+        let sector = alloc::vec![0x5Au8; 0x1000];
+        let pkts = boot::usb_write_firmware_packets(0x1000, 0x20C00, &sector).unwrap();
+        assert_eq!(pkts.len(), 90);
+        assert_eq!(pkts[0].header.offset, 0x1000);
+        assert_eq!(pkts[0].header.chunk_len, 46);
+        assert_eq!(pkts[89].header.offset, 0x1000 + 89 * 46);
+        assert_eq!(pkts[89].header.chunk_len, 2);
+        assert_eq!(pkts[89].header.total_len, 0x20C00);
+
+        assert!(matches!(
+            boot::usb_write_firmware_chunk(0, 0x100, &[]),
+            Err(Error::EmptyPayload)
+        ));
+        assert!(matches!(
+            boot::usb_write_firmware_chunk(0, 0x100, &[0u8; 47]),
+            Err(Error::PayloadTooLarge { max: 46, actual: 47 })
+        ));
+        assert!(matches!(
+            boot::usb_write_firmware_chunk(0, 0, &[0u8; 46]),
+            Err(Error::EmptyFirmwareImage)
+        ));
     }
 }

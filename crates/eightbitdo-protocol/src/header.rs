@@ -23,8 +23,17 @@ pub const HEADER_SIZE: usize = 16;
 /// Size of a USB HID report including the leading report ID byte.
 pub const USB_REPORT_SIZE: usize = 65;
 
-/// Maximum payload carried by one USB HID report (`0x20`).
+/// Maximum payload carried by one USB HID macro report (`0x20`).
 pub const USB_MAX_PAYLOAD: usize = 0x20;
+
+/// Maximum payload carried by one USB HID App Mode configuration report (`0x2D`, 45 bytes).
+pub const USB_APP_CONFIG_MAX_PAYLOAD: usize = 0x2D;
+
+/// Maximum payload carried by one USB HID Bootloader report (`0x2E`, 46 bytes).
+///
+/// A 64-byte HID interrupt transfer carries `2` prefix bytes + `16`
+/// [`CustomHeader`] bytes + up to `46` payload bytes.
+pub const USB_BOOT_MAX_PAYLOAD: usize = 0x2E;
 
 /// BLE App Mode packet prefix written before the header.
 pub const BLE_APP_PREFIX: u8 = 0x04;
@@ -38,8 +47,14 @@ pub const USB_APP_TX_PREFIX: [u8; 2] = [0x81, 0x04];
 /// First two bytes of an App Mode USB HID report received from the controller.
 pub const USB_APP_RX_PREFIX: [u8; 2] = [0x02, 0x04];
 
-/// First two bytes of a Bootloader USB HID report received from the controller.
+/// First two bytes of a legacy Bootloader PID check USB HID report.
 pub const USB_BOOT_RX_PREFIX: [u8; 2] = [0x00, 0x05];
+
+/// First two bytes of a Bootloader USB HID report sent to the controller (`[0x81, 0x05]`).
+pub const USB_BOOT_TX_REPORT_PREFIX: [u8; 2] = [0x81, 0x05];
+
+/// First two bytes of a Bootloader USB HID report received from the controller (`[0x02, 0x05]`).
+pub const USB_BOOT_RX_REPORT_PREFIX: [u8; 2] = [0x02, 0x05];
 
 /// Which BLE channel a packet belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +205,76 @@ pub fn encode_ble_payloadless(kind: PacketKind, header: &CustomHeader) -> Vec<u8
     out
 }
 
+fn encode_usb_report_payloadless(prefix: [u8; 2], header: &CustomHeader) -> [u8; USB_REPORT_SIZE] {
+    let mut out = [0u8; USB_REPORT_SIZE];
+    out[0] = prefix[0];
+    out[1] = prefix[1];
+    out[2..2 + HEADER_SIZE].copy_from_slice(&header.to_bytes());
+    out
+}
+
+fn encode_usb_report(
+    prefix: [u8; 2],
+    max_payload: usize,
+    header: &CustomHeader,
+    payload: &[u8],
+) -> Result<[u8; USB_REPORT_SIZE], Error> {
+    if payload.len() > max_payload {
+        return Err(Error::PayloadTooLarge {
+            max: max_payload,
+            actual: payload.len(),
+        });
+    }
+    if header.chunk_len as usize != payload.len() {
+        return Err(Error::ChunkLenMismatch {
+            declared: header.chunk_len,
+            actual: payload.len(),
+        });
+    }
+    let mut out = encode_usb_report_payloadless(prefix, header);
+    out[2 + HEADER_SIZE..2 + HEADER_SIZE + payload.len()].copy_from_slice(payload);
+    Ok(out)
+}
+
+fn decode_usb_report_header<'a>(
+    report: &'a [u8],
+    expected_prefix: [u8; 2],
+    frame_error: &'static str,
+) -> Result<(CustomHeader, &'a [u8]), Error> {
+    let data = if report.len() == USB_REPORT_SIZE {
+        &report[1..]
+    } else {
+        report
+    };
+    if data.len() < 2 + HEADER_SIZE {
+        return Err(Error::InvalidLength {
+            expected: 2 + HEADER_SIZE,
+            actual: data.len(),
+        });
+    }
+    if data[0..2] != expected_prefix {
+        return Err(Error::InvalidFrame(frame_error));
+    }
+    let header = CustomHeader::parse(&data[2..])?;
+    Ok((header, &data[2 + HEADER_SIZE..]))
+}
+
+fn decode_usb_report<'a>(
+    report: &'a [u8],
+    expected_prefix: [u8; 2],
+    frame_error: &'static str,
+) -> Result<(CustomHeader, &'a [u8]), Error> {
+    let (header, rest) = decode_usb_report_header(report, expected_prefix, frame_error)?;
+    let chunk_len = header.chunk_len as usize;
+    if rest.len() < chunk_len {
+        return Err(Error::InvalidLength {
+            expected: 2 + HEADER_SIZE + chunk_len,
+            actual: 2 + HEADER_SIZE + rest.len(),
+        });
+    }
+    Ok((header, &rest[..chunk_len]))
+}
+
 /// Encode a payload-less command as a 65-byte App Mode USB HID report.
 ///
 /// The declared `chunk_len` is preserved in the header, but no payload bytes
@@ -197,11 +282,7 @@ pub fn encode_ble_payloadless(kind: PacketKind, header: &CustomHeader) -> Vec<u8
 /// [`encode_ble_payloadless`] for the commands this applies to.
 #[must_use]
 pub fn encode_usb_app_payloadless(header: &CustomHeader) -> [u8; USB_REPORT_SIZE] {
-    let mut out = [0u8; USB_REPORT_SIZE];
-    out[0] = USB_APP_TX_PREFIX[0];
-    out[1] = USB_APP_TX_PREFIX[1];
-    out[2..2 + HEADER_SIZE].copy_from_slice(&header.to_bytes());
-    out
+    encode_usb_report_payloadless(USB_APP_TX_PREFIX, header)
 }
 
 /// Decode an App Mode BLE notification (`0x600F`: no prefix byte).
@@ -220,32 +301,33 @@ pub fn decode_app_response(data: &[u8]) -> Result<(CustomHeader, &[u8]), Error> 
     Ok((header, &data[HEADER_SIZE..end]))
 }
 
-/// Encode an App Mode USB HID report (65 bytes: report ID + 64-byte report).
+/// Encode an App Mode USB HID macro report (65 bytes: report ID + 64-byte report).
 ///
-/// `payload` is limited to 32 bytes (`0x20`); the remaining report bytes are
-/// zero padding.
+/// `payload` is limited to 32 bytes (`0x20`, [`USB_MAX_PAYLOAD`]); the
+/// remaining report bytes are zero padding.
 pub fn encode_usb_app(
     header: &CustomHeader,
     payload: &[u8],
 ) -> Result<[u8; USB_REPORT_SIZE], Error> {
-    if payload.len() > USB_MAX_PAYLOAD {
-        return Err(Error::PayloadTooLarge {
-            max: USB_MAX_PAYLOAD,
-            actual: payload.len(),
-        });
-    }
-    if header.chunk_len as usize != payload.len() {
-        return Err(Error::ChunkLenMismatch {
-            declared: header.chunk_len,
-            actual: payload.len(),
-        });
-    }
-    let mut out = [0u8; USB_REPORT_SIZE];
-    out[0] = USB_APP_TX_PREFIX[0];
-    out[1] = USB_APP_TX_PREFIX[1];
-    out[2..2 + HEADER_SIZE].copy_from_slice(&header.to_bytes());
-    out[2 + HEADER_SIZE..2 + HEADER_SIZE + payload.len()].copy_from_slice(payload);
-    Ok(out)
+    encode_usb_report(USB_APP_TX_PREFIX, USB_MAX_PAYLOAD, header, payload)
+}
+
+/// Encode an App Mode USB HID configuration report (up to 45 payload bytes,
+/// [`USB_APP_CONFIG_MAX_PAYLOAD`]).
+///
+/// Windows USB/2.4G config reads and writes use up to `0x2D` (45) payload
+/// bytes per 64-byte HID frame (`2` prefix + `16` header + `45` payload = `63`
+/// bytes).
+pub fn encode_usb_app_config(
+    header: &CustomHeader,
+    payload: &[u8],
+) -> Result<[u8; USB_REPORT_SIZE], Error> {
+    encode_usb_report(
+        USB_APP_TX_PREFIX,
+        USB_APP_CONFIG_MAX_PAYLOAD,
+        header,
+        payload,
+    )
 }
 
 /// Decode an App Mode USB HID report.
@@ -254,31 +336,58 @@ pub fn encode_usb_app(
 /// leading report ID, which is stripped. The remaining data must start with
 /// [`USB_APP_RX_PREFIX`].
 pub fn decode_usb_app(report: &[u8]) -> Result<(CustomHeader, &[u8]), Error> {
-    let data = if report.len() == USB_REPORT_SIZE {
-        &report[1..]
-    } else {
-        report
-    };
-    if data.len() < 2 + HEADER_SIZE {
-        return Err(Error::InvalidLength {
-            expected: 2 + HEADER_SIZE,
-            actual: data.len(),
-        });
-    }
-    if data[0..2] != USB_APP_RX_PREFIX {
-        return Err(Error::InvalidFrame(
-            "USB App report must start with 0x02 0x04",
-        ));
-    }
-    let header = CustomHeader::parse(&data[2..])?;
-    let end = 2 + HEADER_SIZE + header.chunk_len as usize;
-    if data.len() < end {
-        return Err(Error::InvalidLength {
-            expected: end,
-            actual: data.len(),
-        });
-    }
-    Ok((header, &data[2 + HEADER_SIZE..end]))
+    decode_usb_report(
+        report,
+        USB_APP_RX_PREFIX,
+        "USB App report must start with 0x02 0x04",
+    )
+}
+
+/// Encode a payload-less Bootloader USB HID report (`[0x81, 0x05]`).
+#[must_use]
+pub fn encode_usb_boot_payloadless(header: &CustomHeader) -> [u8; USB_REPORT_SIZE] {
+    encode_usb_report_payloadless(USB_BOOT_TX_REPORT_PREFIX, header)
+}
+
+/// Encode a Bootloader USB HID report (`[0x81, 0x05]`, up to
+/// [`USB_BOOT_MAX_PAYLOAD`] = 46 payload bytes).
+pub fn encode_usb_boot(
+    header: &CustomHeader,
+    payload: &[u8],
+) -> Result<[u8; USB_REPORT_SIZE], Error> {
+    encode_usb_report(
+        USB_BOOT_TX_REPORT_PREFIX,
+        USB_BOOT_MAX_PAYLOAD,
+        header,
+        payload,
+    )
+}
+
+/// Decode a Bootloader USB HID report (`[0x02, 0x05]`) with its declared
+/// `chunk_len` payload slice.
+///
+/// Accepts either the raw 64-byte report or a 65-byte buffer with a leading
+/// report ID, which is stripped.
+pub fn decode_usb_boot(report: &[u8]) -> Result<(CustomHeader, &[u8]), Error> {
+    decode_usb_report(
+        report,
+        USB_BOOT_RX_REPORT_PREFIX,
+        "USB Boot report must start with 0x02 0x05",
+    )
+}
+
+/// Decode a Bootloader USB HID report (`[0x02, 0x05]`) without checking that
+/// `header.chunk_len` bytes fit inside the report.
+///
+/// Use this for header-only acknowledgements where the firmware echoes a large
+/// commit size in `chunk_len` (such as `512` at a flash page boundary) without
+/// transmitting that many payload bytes.
+pub fn decode_usb_boot_header(report: &[u8]) -> Result<(CustomHeader, &[u8]), Error> {
+    decode_usb_report_header(
+        report,
+        USB_BOOT_RX_REPORT_PREFIX,
+        "USB Boot report must start with 0x02 0x05",
+    )
 }
 
 #[cfg(test)]
@@ -410,5 +519,91 @@ mod tests {
                 actual: 33
             })
         );
+    }
+
+    #[test]
+    fn usb_app_config_allows_45_bytes_and_rejects_46() {
+        let payload = [0x5Au8; USB_APP_CONFIG_MAX_PAYLOAD];
+        let header = CustomHeader::new(0x0001, 0, 0x0AD0, 0).with_payload(&payload);
+        let report = encode_usb_app_config(&header, &payload).unwrap();
+        assert_eq!(&report[0..2], &[0x81, 0x04]);
+        assert_eq!(&report[18..18 + 45], &payload);
+        assert_eq!(&report[63..65], &[0, 0]);
+
+        let too_large = [0u8; USB_APP_CONFIG_MAX_PAYLOAD + 1];
+        let bad_header = CustomHeader::new(0x0001, 0, 0x0AD0, 0).with_chunk_len(46);
+        assert_eq!(
+            encode_usb_app_config(&bad_header, &too_large),
+            Err(Error::PayloadTooLarge {
+                max: 45,
+                actual: 46,
+            })
+        );
+    }
+
+    #[test]
+    fn usb_boot_report_layout_allows_46_bytes_and_rejects_47() {
+        assert_eq!(USB_BOOT_TX_REPORT_PREFIX, [0x81, 0x05]);
+        assert_eq!(USB_BOOT_RX_REPORT_PREFIX, [0x02, 0x05]);
+        assert_eq!(USB_BOOT_MAX_PAYLOAD, 46);
+        assert_eq!(USB_APP_CONFIG_MAX_PAYLOAD, 45);
+
+        let payload = [0xA5u8; USB_BOOT_MAX_PAYLOAD];
+        let header = CustomHeader::new(0x0003, 0, 0x20C00, 0).with_payload(&payload);
+        let report = encode_usb_boot(&header, &payload).unwrap();
+        assert_eq!(report.len(), USB_REPORT_SIZE);
+        assert_eq!(&report[0..2], &[0x81, 0x05]);
+        assert_eq!(&report[2..18], &header.to_bytes());
+        assert_eq!(&report[18..64], &payload);
+        assert_eq!(report[64], 0);
+
+        let too_large = [0u8; USB_BOOT_MAX_PAYLOAD + 1];
+        let bad_header = CustomHeader::new(0x0003, 0, 0x20C00, 0).with_chunk_len(47);
+        assert_eq!(
+            encode_usb_boot(&bad_header, &too_large),
+            Err(Error::PayloadTooLarge {
+                max: 46,
+                actual: 47,
+            })
+        );
+    }
+
+    #[test]
+    fn usb_boot_decode_strips_report_id_and_accepts_64_byte_report() {
+        let header = CustomHeader::new(0x0000, 0x00C3, 2, 0).with_payload(&[0x74, 0x06]);
+        let mut report65 = [0u8; 65];
+        report65[0] = 0x00;
+        report65[1..3].copy_from_slice(&USB_BOOT_RX_REPORT_PREFIX);
+        report65[3..19].copy_from_slice(&header.to_bytes());
+        report65[19..21].copy_from_slice(&[0x74, 0x06]);
+
+        let (parsed, payload) = decode_usb_boot(&report65).unwrap();
+        assert_eq!(parsed, header);
+        assert_eq!(payload, &[0x74, 0x06]);
+
+        let (parsed64, payload64) = decode_usb_boot(&report65[1..]).unwrap();
+        assert_eq!(parsed64, header);
+        assert_eq!(payload64, &[0x74, 0x06]);
+    }
+
+    #[test]
+    fn usb_boot_decode_rejects_wrong_prefix_and_handles_page_ack_header() {
+        let bad = [0u8; 64];
+        assert!(matches!(decode_usb_boot(&bad), Err(Error::InvalidFrame(_))));
+
+        let page_ack = CustomHeader::new(0x0000, 0x0003, 0x2200, 0x4000_0200).with_chunk_len(512);
+        let mut raw = [0u8; 64];
+        raw[0..2].copy_from_slice(&USB_BOOT_RX_REPORT_PREFIX);
+        raw[2..18].copy_from_slice(&page_ack.to_bytes());
+
+        // `decode_usb_boot` rejects because 512 payload bytes are not present.
+        assert!(matches!(
+            decode_usb_boot(&raw),
+            Err(Error::InvalidLength { .. })
+        ));
+        // `decode_usb_boot_header` extracts the echoed page ACK header.
+        let (parsed, rest) = decode_usb_boot_header(&raw).unwrap();
+        assert_eq!(parsed, page_ack);
+        assert_eq!(rest.len(), 64 - 18);
     }
 }
