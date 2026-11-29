@@ -618,8 +618,18 @@ async fn collect_devices(adapter: &Adapter, timeout: Duration) -> Result<Vec<Ble
                 .local_name
                 .clone()
                 .or(properties.advertisement_name.clone());
-            let is_app = name.as_deref() == Some(APP_BLE_NAME)
+            let is_app_candidate = name.as_deref() == Some(APP_BLE_NAME)
                 || properties.services.contains(&APP_SERVICE_UUID);
+            let is_app = if is_app_candidate {
+                let is_connected = if properties.rssi.is_none() {
+                    peripheral.is_connected().await.unwrap_or(false)
+                } else {
+                    false
+                };
+                is_live_peripheral(properties.rssi, is_connected)
+            } else {
+                false
+            };
             devices.insert(
                 address.clone(),
                 BleDevice {
@@ -661,6 +671,14 @@ async fn find_peripheral(
                     continue;
                 }
             }
+            let is_connected = if properties.rssi.is_some() {
+                false
+            } else {
+                peripheral.is_connected().await.unwrap_or(false)
+            };
+            if !is_live_peripheral(properties.rssi, is_connected) {
+                continue;
+            }
             let name = properties.local_name.or(properties.advertisement_name);
             return Ok(Some((peripheral, name)));
         }
@@ -671,6 +689,12 @@ async fn find_peripheral(
         }
         tokio::time::sleep((deadline - now).min(SCAN_POLL_INTERVAL)).await;
     }
+}
+
+/// Returns `true` when a peripheral has a live advertisement (`rssi` present)
+/// or an active link (`is_connected`), filtering out stale BlueZ cache entries.
+fn is_live_peripheral(rssi: Option<i16>, is_connected: bool) -> bool {
+    rssi.is_some() || is_connected
 }
 
 fn matches_name(properties: &btleplug::api::PeripheralProperties, wanted: &str) -> bool {
@@ -1033,5 +1057,13 @@ mod tests {
             BleLock::acquire_at(&path).expect("dropping the transport lock slot must release");
         drop(reacquired);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn is_live_peripheral_ignores_uncached_disconnected_entries() {
+        assert!(is_live_peripheral(Some(-55), false));
+        assert!(is_live_peripheral(Some(-55), true));
+        assert!(is_live_peripheral(None, true));
+        assert!(!is_live_peripheral(None, false));
     }
 }
