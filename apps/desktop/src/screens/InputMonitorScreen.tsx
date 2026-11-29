@@ -1,4 +1,12 @@
-import { Banner } from "../components";
+import { useState } from "react";
+
+import {
+  Banner,
+  Button,
+  ControllerSchematicSvg,
+  type StickLedStyle,
+} from "../components";
+import { COLORS } from "../design/tokens";
 import {
   formatSigned,
   formatTrigger,
@@ -7,44 +15,32 @@ import {
   screenOffset,
   type StickVector,
 } from "../input/input-report";
+import type { InputReportEvent, TransportKind } from "../lib/connection";
 
-/** スティック図の一辺（SVG viewBox）。 */
 const PAD_SIZE = 160;
-/** 外周円の半径。 */
-const PAD_RADIUS = 79;
-/** 現在位置ドットが動ける半径（外周と重ならない値）。 */
-const STICK_DOT_RADIUS = 72;
-/** 現在位置ドットの半径（直径 6px = pulse-green のステータスドット）。 */
-const DOT_RADIUS = 3;
-/** 軌跡として残す過去位置の比率（中心 → 現在位置）。 */
+const PAD_RADIUS = 72;
+const STICK_DOT_RADIUS = 64;
+const DOT_RADIUS = 4;
 const TRAIL_STEPS = [0.4, 0.6, 0.8] as const;
-/** 軌跡の不透明度（中心側ほど淡い）。色は変えず、不透明度だけを変える。 */
-const TRAIL_OPACITY = [0.18, 0.32, 0.48] as const;
-/** 押下中のボタン（見本）。 */
-const PRESSED = ["A", "L1"] as const;
+const TRAIL_OPACITY = [0.22, 0.4, 0.65] as const;
 
-/**
- * 画面の見本データ。実機の入力は次のフェーズで接続する。
- * 左スティックは右上、右スティックは左下、L2 は 62 % の想定。
- */
-const SAMPLE = {
-  left: normalizeStick(180, 140),
-  right: normalizeStick(117, 88),
-  leftTrigger: normalizeTrigger(158),
-  rightTrigger: normalizeTrigger(31),
-} as const;
+const SAMPLE_BUTTONS = ["A", "L1", "P1", "P4"] as const;
+const SAMPLE_LEFT = normalizeStick(180, 88);
+const SAMPLE_RIGHT = normalizeStick(117, 140);
+const SAMPLE_TRIG_L = normalizeTrigger(158);
+const SAMPLE_TRIG_R = normalizeTrigger(31);
 
-interface StickPadProps {
+function StickPad({
+  label,
+  vector,
+  rawX,
+  rawY,
+}: {
   label: string;
   vector: StickVector;
-}
-
-/**
- * スティック 1 本の図。外周 1px iron・中央十字 1px graphite・現在位置は
- * pulse-green の 6px ドット・軌跡は pulse-green の 1px 線（不透明度のみ変化）。
- * Y の符号は `screenOffset`（アダプタ層の `Y_SIGN` を反映）で 1 回だけ反転する。
- */
-function StickPad({ label, vector }: StickPadProps) {
+  rawX: number;
+  rawY: number;
+}) {
   const center = PAD_SIZE / 2;
   const dot = screenOffset(vector, STICK_DOT_RADIUS);
   const points = TRAIL_STEPS.map((step) =>
@@ -54,31 +50,25 @@ function StickPad({ label, vector }: StickPadProps) {
   return (
     <figure
       data-testid="stick-pad"
-      className="flex min-w-0 flex-col items-center gap-2"
+      className="flex min-w-0 flex-col items-center gap-2 rounded-xl border border-stage-border bg-stage-well p-4"
     >
-      <svg
-        viewBox={`0 0 ${PAD_SIZE} ${PAD_SIZE}`}
-        aria-hidden="true"
-        className="block size-40"
-      >
-        {/* 外枠 1px iron */}
+      <svg viewBox={`0 0 ${PAD_SIZE} ${PAD_SIZE}`} aria-hidden="true" className="block size-36">
         <circle
           cx={center}
           cy={center}
           r={PAD_RADIUS}
-          strokeWidth={1}
-          className="fill-none stroke-iron"
+          strokeWidth={1.2}
+          fill="var(--md-stage-surface)"
+          stroke="var(--md-stage-border)"
         />
-        {/* 中央十字 1px graphite */}
         <path
-          d={`M${center - 12} ${center}H${center + 12}M${center} ${center - 12}V${center + 12}`}
+          d={`M${center - PAD_RADIUS} ${center}H${center + PAD_RADIUS}M${center} ${center - PAD_RADIUS}V${center + PAD_RADIUS}`}
           strokeWidth={1}
-          className="stroke-graphite"
+          stroke="var(--md-stage-border)"
         />
-        {/* 軌跡: pulse-green の 1px 線。色は変えず不透明度だけを変える */}
         {points.map((point, index) => {
           const previous = index === 0 ? { x: center, y: center } : points[index - 1];
-          const opacity = TRAIL_OPACITY[index] ?? 0.48;
+          const opacity = TRAIL_OPACITY[index] ?? 0.5;
           return (
             <line
               key={`trail-${String(index)}`}
@@ -86,130 +76,270 @@ function StickPad({ label, vector }: StickPadProps) {
               y1={previous?.y ?? center}
               x2={point.x}
               y2={point.y}
-              strokeWidth={1}
+              strokeWidth={1.5}
               strokeOpacity={opacity}
               strokeLinecap="round"
-              className="stroke-pulse-green"
+              stroke="var(--md-stage-live)"
             />
           );
         })}
-        {/* 現在位置: pulse-green の 6px ドット */}
         <circle
           cx={center + dot.x}
           cy={center + dot.y}
           r={DOT_RADIUS}
-          className="fill-pulse-green"
+          fill="var(--md-stage-live)"
         />
       </svg>
-      <figcaption className="font-mono text-micro tracking-meta text-smoke">
+      <figcaption className="font-mono text-micro tracking-meta text-stage-muted">
         {label}
       </figcaption>
-      <p className="font-mono text-meta whitespace-nowrap text-chalk">
+      <p className="font-mono text-meta whitespace-nowrap text-stage-on-surface">
         X {formatSigned(vector.x)}
-        <span className="px-1 text-smoke">/</span>
+        <span className="px-1 text-stage-muted">/</span>
         Y {formatSigned(vector.y)}
+      </p>
+      <p className="font-mono text-micro text-stage-muted">
+        生値 ({rawX}, {rawY})
       </p>
     </figure>
   );
 }
 
-function TriggerBar({ label, value }: { label: string; value: number }) {
+function TriggerBar({ label, value, raw }: { label: string; value: number; raw: number }) {
   return (
     <div className="flex items-center gap-3">
-      <dt className="w-6 font-mono text-micro tracking-meta text-smoke uppercase">
-        {label}
-      </dt>
+      <dt className="w-8 font-mono text-micro font-semibold text-stage-muted">{label}</dt>
       <dd className="flex flex-1 items-center gap-3">
-        {/* 1px iron の枠 + chalk の塗りバー（高さ 4px） */}
-        <span className="flex h-2.5 flex-1 items-center border border-iron px-px">
+        <span className="flex h-3 flex-1 items-center overflow-hidden rounded-full bg-stage-well p-0.5">
           <span
-            className="block h-1 bg-chalk"
+            className="block h-2 rounded-full bg-stage-live"
             style={{ width: `${Math.round(value * 100)}%` }}
           />
         </span>
-        <span className="w-9 text-right font-mono text-meta text-chalk">
-          {formatTrigger(value)}
+        <span className="w-20 text-right font-mono text-meta text-stage-on-surface">
+          {formatTrigger(value)} ({raw})
         </span>
       </dd>
     </div>
   );
 }
 
-/**
- * 入力モニター画面。全体が暗いため「暗いステージ」は carbon 地 + 1px graphite の
- * パネルに置き換える（面の色替えはしない）。静止プレビューなので、図と数値は
- * 同じ正規化値から作る。
- */
-export function InputMonitorScreen() {
-  return (
-    <div>
-      <h1 className="text-display tracking-display text-balance text-chalk">
-        入力モニター
-      </h1>
-      <p className="mt-3 mb-6 max-w-prose text-body text-smoke text-pretty">
-        スティックとトリガーの状態を表示します。
-      </p>
+export interface InputMonitorScreenProps {
+  connected: boolean;
+  isDemoPreview: boolean;
+  transport: TransportKind;
+  monitoring: boolean;
+  monitorError: string | null;
+  liveReport: InputReportEvent | null;
+  ledStyle: StickLedStyle;
+  activeSlotIndex: number;
+  onStartMonitor: () => void;
+  onStopMonitor: () => void;
+}
 
-      <div className="mb-6">
-        <Banner tone="warning" title="見本の値です">
-          ステージの表示はダミーデータです。実機の入力は次のフェーズで表示します。
-        </Banner>
+export function InputMonitorScreen({
+  connected,
+  isDemoPreview,
+  transport,
+  monitoring,
+  monitorError,
+  liveReport,
+  ledStyle,
+  activeSlotIndex,
+  onStartMonitor,
+  onStopMonitor,
+}: InputMonitorScreenProps) {
+  const [demoButtons, setDemoButtons] = useState<string[]>([...SAMPLE_BUTTONS]);
+  const isLive = connected && !isDemoPreview && liveReport !== null;
+  const isConnectedIdle = connected && !isDemoPreview && liveReport === null;
+
+  const leftVec: StickVector = isLive
+    ? { x: liveReport.leftX, y: liveReport.leftY }
+    : isConnectedIdle
+      ? { x: 0, y: 0 }
+      : SAMPLE_LEFT;
+  const rightVec: StickVector = isLive
+    ? { x: liveReport.rightX, y: liveReport.rightY }
+    : isConnectedIdle
+      ? { x: 0, y: 0 }
+      : SAMPLE_RIGHT;
+  const leftRaw = isLive
+    ? { x: liveReport.rawLeftX, y: liveReport.rawLeftY }
+    : isConnectedIdle
+      ? { x: 127, y: 127 }
+      : { x: 180, y: 88 };
+  const rightRaw = isLive
+    ? { x: liveReport.rawRightX, y: liveReport.rawRightY }
+    : isConnectedIdle
+      ? { x: 127, y: 127 }
+      : { x: 117, y: 140 };
+  const leftTrig = isLive ? liveReport.triggerLNorm : isConnectedIdle ? 0 : SAMPLE_TRIG_L;
+  const rightTrig = isLive ? liveReport.triggerRNorm : isConnectedIdle ? 0 : SAMPLE_TRIG_R;
+  const leftTrigRaw = isLive ? liveReport.triggerL : isConnectedIdle ? 0 : 158;
+  const rightTrigRaw = isLive ? liveReport.triggerR : isConnectedIdle ? 0 : 31;
+  const pressedButtons = isLive ? liveReport.pressedButtons : isConnectedIdle ? [] : demoButtons;
+  const batteryRaw = isLive ? liveReport.battery : isConnectedIdle ? null : 88;
+  const showBattery = transport !== "usb" && batteryRaw !== null;
+
+  const toggleDemoButton = (name: string) => {
+    if (isLive || isConnectedIdle) return;
+    setDemoButtons((prev) =>
+      prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name],
+    );
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-display font-normal tracking-display text-on-surface text-balance">
+            入力モニター
+          </h1>
+          <p className="mt-2 max-w-prose text-body text-on-surface-variant text-pretty">
+            20 ms 入力レポート（cmd=0x0003）のスティック・トリガー・前面および背面 4 ボタン（PL / PR / L4 / R4）を表示します。
+          </p>
+        </div>
+
+        {!isDemoPreview && (
+          <div className="flex items-center gap-2">
+            {monitoring ? (
+              <Button variant="danger" onClick={onStopMonitor}>
+                モニターを停止
+              </Button>
+            ) : (
+              <Button
+                onClick={onStartMonitor}
+                disabled={!connected}
+                disabledReason={!connected ? "先にデバイスへ接続してください。" : undefined}
+              >
+                モニターを開始
+              </Button>
+            )}
+          </div>
+        )}
       </div>
 
-      <section aria-labelledby="input-stage-title">
-        <h2 id="input-stage-title" className="sr-only">
-          入力モニターのステージ
-        </h2>
-        <div className="mb-2 flex justify-end">
-          <span className="font-mono text-micro tracking-meta whitespace-nowrap text-smoke">
-            12 B / 0x0003
-          </span>
+      {monitorError !== null && (
+        <Banner tone="danger" title="入力モニターでエラーが発生しました。">
+          {monitorError}
+        </Banner>
+      )}
+
+      {isConnectedIdle && (
+        <Banner tone="info" title="入力モニター待機中">
+          「モニターを開始」を押すと、実機の 20 ms 入力ストリームを表示します。
+        </Banner>
+      )}
+
+      {!isLive && !isConnectedIdle && (
+        <Banner tone="warning" title="見本の値です">
+          {isDemoPreview
+            ? "デモプレビュー用の見本データです。背面ボタンチップを押すと表示を切り替えられます。"
+            : "未接続のため見本データを表示しています。接続後に実機の入力へ切り替わります。"}
+        </Banner>
+      )}
+
+      <section aria-labelledby="input-stage-title" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="input-stage-title" className="text-subheading font-medium text-on-surface">
+            リアルタイムステージ
+          </h2>
+          <div className="flex items-center gap-3 font-mono text-micro text-on-surface-variant">
+            <span>12 B / 0x0003</span>
+            {isLive && <span>間引き {liveReport.droppedReports} 件</span>}
+          </div>
         </div>
 
         <div
           data-testid="input-stage"
-          className="rounded-md border border-graphite bg-carbon p-6 text-chalk"
+          className="rounded-xl border border-stage-border bg-stage-surface p-6 text-stage-on-surface"
         >
-          <div className="mb-5 flex items-center justify-between gap-2">
-            <span className="font-mono text-micro tracking-meta text-smoke">
-              見本の値
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
+            <span className="font-mono text-micro tracking-meta text-stage-muted">
+              {isLive ? "実機受信中 (20 ms)" : isConnectedIdle ? "実機待機中（ニュートラル）" : "見本の値"}
             </span>
-            <span className="font-mono text-micro tracking-meta text-smoke">
-              受信していません
-            </span>
+            <div className="flex items-center gap-3 font-mono text-micro text-stage-muted">
+              {showBattery && <span>バッテリー生値 {batteryRaw}</span>}
+              <span>{monitoring && isLive ? "ストリーム有効" : "受信待機"}</span>
+            </div>
           </div>
 
-          <div className="mx-auto w-full max-w-lg">
-            <div className="grid grid-cols-2 gap-6">
-              <StickPad label="左スティック" vector={SAMPLE.left} />
-              <StickPad label="右スティック" vector={SAMPLE.right} />
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2 lg:items-center">
+            <div className="flex flex-col items-center rounded-xl border border-stage-border bg-stage-well p-4">
+              <ControllerSchematicSvg
+                led={ledStyle.mode === "off" ? { mode: "single", color: COLORS["--md-primary"] } : ledStyle}
+                activeProfileIndex={activeSlotIndex}
+                pressedButtons={pressedButtons}
+              />
+              {!isLive && !isConnectedIdle && (
+                <div className="mt-3 flex flex-wrap justify-center gap-1.5">
+                  {["A", "B", "X", "Y", "L1", "R1", "P1", "P2", "P3", "P4"].map((btn) => {
+                    const active = pressedButtons.includes(btn);
+                    return (
+                      <button
+                        key={btn}
+                        type="button"
+                        onClick={() => toggleDemoButton(btn)}
+                        className={`cursor-pointer rounded-xs px-2 py-0.5 font-mono text-micro font-semibold transition-colors ${
+                          active
+                            ? "bg-primary text-on-primary"
+                            : "bg-stage-surface text-stage-muted hover:text-stage-on-surface"
+                        }`}
+                      >
+                        {btn === "P1" ? "PL" : btn === "P2" ? "PR" : btn === "P3" ? "L4" : btn === "P4" ? "R4" : btn}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            <dl className="mt-6 grid gap-3 border-t border-graphite pt-5">
-              <TriggerBar label="L2" value={SAMPLE.leftTrigger} />
-              <TriggerBar label="R2" value={SAMPLE.rightTrigger} />
-              <div className="flex items-center justify-between gap-2">
-                <dt className="font-mono text-micro tracking-meta text-smoke uppercase">
-                  押下
-                </dt>
-                <dd className="flex flex-wrap justify-end gap-2">
-                  {PRESSED.map((button) => (
-                    <span
-                      key={button}
-                      className="inline-flex h-5 min-w-6 items-center justify-center rounded-xs border border-chalk px-2 font-mono text-micro text-chalk"
-                    >
-                      {button}
-                    </span>
-                  ))}
-                </dd>
+            <div className="space-y-5">
+              <div className="grid grid-cols-2 gap-4">
+                <StickPad
+                  label="左スティック"
+                  vector={leftVec}
+                  rawX={leftRaw.x}
+                  rawY={leftRaw.y}
+                />
+                <StickPad
+                  label="右スティック"
+                  vector={rightVec}
+                  rawX={rightRaw.x}
+                  rawY={rightRaw.y}
+                />
               </div>
-            </dl>
+
+              <dl className="grid gap-3 rounded-xl border border-stage-border bg-stage-well p-4">
+                <TriggerBar label="L2" value={leftTrig} raw={leftTrigRaw} />
+                <TriggerBar label="R2" value={rightTrig} raw={rightTrigRaw} />
+                <div className="flex items-center justify-between gap-2 border-t border-stage-border pt-3">
+                  <dt className="font-mono text-micro tracking-meta text-stage-muted uppercase">
+                    押下中
+                  </dt>
+                  <dd className="flex flex-wrap justify-end gap-1.5">
+                    {pressedButtons.length === 0 ? (
+                      <span className="font-mono text-micro text-stage-muted">なし</span>
+                    ) : (
+                      pressedButtons.map((button) => (
+                        <span
+                          key={button}
+                          className="inline-flex h-6 min-w-7 items-center justify-center rounded-xs border border-stage-live bg-stage-surface px-2 font-mono text-micro font-semibold text-stage-live"
+                        >
+                          {button}
+                        </span>
+                      ))
+                    )}
+                  </dd>
+                </div>
+              </dl>
+            </div>
           </div>
         </div>
 
-        <div className="mt-2 flex justify-between gap-2 font-mono text-micro tracking-meta text-smoke">
-          <span>画面表示では上が正（生値の向きは実機確認前）</span>
-          <span>実機の入力は未接続</span>
+        <div className="flex flex-wrap justify-between gap-2 font-mono text-micro text-on-surface-variant">
+          <span>Y 軸は上が正（生値 0=上 / 127=中央 / 255=下, Y_SIGN=-1 確定）</span>
+          <span>{isLive ? "Rust 側 20 ms 最新値間引き経路" : "前面 + 背面 4 ボタン (PL / PR / L4 / R4)"}</span>
         </div>
       </section>
     </div>

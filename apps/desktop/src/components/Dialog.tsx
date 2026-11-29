@@ -5,20 +5,17 @@ import { CloseIcon } from "./icons";
 export interface DialogProps {
   open: boolean;
   title: string;
+  subtitle?: string;
   onClose: () => void;
   children: ReactNode;
   footer?: ReactNode;
-  /** 幅 480（md） / 確認用 560（lg） */
   size?: "md" | "lg";
 }
 
-/**
- * ネイティブ `<dialog>` + `showModal()` を使う。
- * パネルは carbon 地 + 1px graphite 枠 + 8px 角丸。影は使わない。
- */
 export function Dialog({
   open,
   title,
+  subtitle,
   onClose,
   children,
   footer,
@@ -39,16 +36,13 @@ export function Dialog({
     }
 
     previousFocus.current =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     if (typeof dialog.showModal === "function") {
       if (!dialog.open) {
         dialog.showModal();
       }
     } else {
-      // jsdom など showModal が無い環境では open 属性で代替する。
       dialog.setAttribute("open", "");
     }
 
@@ -78,25 +72,30 @@ export function Dialog({
       data-size={size}
       aria-labelledby={titleId}
     >
-      <div className="dialog-enter flex max-h-full flex-col overflow-hidden rounded-md border border-graphite bg-carbon">
-        <header className="flex items-start justify-between gap-4 px-6 pt-6 pb-3">
-          <h2 id={titleId} className="text-heading text-chalk">
-            {title}
-          </h2>
+      <div className="dialog-enter flex max-h-full flex-col overflow-hidden rounded-2xl border border-surface-highest bg-surface">
+        <header className="flex items-start justify-between gap-4 px-6 pt-5 pb-3">
+          <div className="min-w-0">
+            <h2 id={titleId} className="text-dialog font-medium text-on-surface">
+              {title}
+            </h2>
+            {subtitle !== undefined && (
+              <p className="mt-0.5 text-meta text-on-surface-variant">{subtitle}</p>
+            )}
+          </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="閉じる"
-            className="inline-flex size-8 shrink-0 items-center justify-center rounded-icon text-chalk transition-colors duration-90 ease-standard hover:bg-paper-ink"
+            className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors duration-90 ease-standard hover:bg-surface-high"
           >
             <CloseIcon />
           </button>
         </header>
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-5 text-body text-smoke">
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-5 text-body text-on-surface-variant">
           {children}
         </div>
         {footer !== undefined && (
-          <footer className="flex justify-end gap-2 px-6 py-5">
+          <footer className="flex justify-end gap-2 border-t border-surface-highest px-6 py-4">
             {footer}
           </footer>
         )}

@@ -10,7 +10,7 @@ const BASE_PROPS = {
 };
 
 describe("SideNav の接続先", () => {
-  it("未接続では「未接続」だけを出し、名前・アドレス・MTU を出さない", () => {
+  it("未接続では「未接続」だけを出し、アドレス・MTU を出さない", () => {
     render(<SideNav {...BASE_PROPS} connection={null} />);
 
     expect(screen.getByText("接続先")).toBeInTheDocument();
@@ -28,12 +28,16 @@ describe("SideNav の接続先", () => {
           address: "AA:BB:CC:DD:EE:FF",
           mtu: 200,
         }}
+        activeSlotIndex={0}
+        activeSlotName="アクション"
+        activeSlotFlag="0x20200911"
       />,
     );
 
-    expect(screen.getByText("Test Pad")).toBeInTheDocument();
+    expect(screen.getAllByText("Test Pad").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("AA:BB:CC:DD:EE:FF")).toBeInTheDocument();
     expect(screen.getByText("MTU 200")).toBeInTheDocument();
+    expect(screen.getByText(/P1 アクション/)).toBeInTheDocument();
     expect(screen.queryByText("未接続")).toBeNull();
   });
 });

@@ -1,7 +1,7 @@
 # Tauri v2 GUI 移行計画とクロスプラットフォーム方針
 
 - 決定日: **2026-11-23**
-- 状態: **計画 + P0/P1 実装済み**（2026-11-23。`apps/desktop` の雛形・デザイン・CI・CSP まで追加済み。P2 以降は未着手。詳細は §5 の状態注記）
+- 状態: **P0〜P4 実装済み（PR #32 / PR #38。Tauri P3/P4 の実機 GUI 書き込みは未検証・Tier 3。P6 以降は未着手。詳細は §5 の状態表）**
 - 対象: デスクトップ GUI とモバイル GUI の実装方式、配布形式、検証方針、日本語 UI の用語
 - 正本の範囲: この文書は **GUI の実装方式と移行手順** の正本です。ライセンス・配布の決定は [DISTRIBUTION_POLICY.md](DISTRIBUTION_POLICY.md)、レビュー Tier は [REVIEW_TIERS.md](REVIEW_TIERS.md)、プロトコルは [PROTOCOL_SPEC.md](PROTOCOL_SPEC.md) を正本とし、この文書では変更しません。
 
@@ -40,7 +40,7 @@
 
 - 配布・ライセンス・マネタイズの方針（[DISTRIBUTION_POLICY.md](DISTRIBUTION_POLICY.md)、決定日 2026-11-23）
 - レビュー Tier と `review-gate` の運用（[REVIEW_TIERS.md](REVIEW_TIERS.md)）
-- 書き込みの安全原則（pre-write backup、read-back 検証、TOCTOU、確認ダイアログ）
+- 書き込みの安全原則（セッション初回書込前の 1 回だけの自動バックアップ、read-back 検証、operation lock、二重送信防止、記録中書込禁止。TOCTOU・毎回確認ダイアログは廃止し、確認ダイアログはバックアップ復元・初期化・将来の OTA のみに限定）
 - プロトコル・構造体・マクロの仕様（[PROTOCOL_SPEC.md](PROTOCOL_SPEC.md)、[STRUCT_BT2_2768B.md](STRUCT_BT2_2768B.md)）
 
 ---
@@ -100,13 +100,13 @@ graph TD
 
 - **Web UI**: 表示と入力だけを持つ。BLE・ファイル・OS の機能を直接呼ばない。状態は表示用のモデルに限定し、デバイスの状態は Rust 側を正とする。
 - **Tauri IPC**: 要求と応答は commands、連続する入力や進捗は events。入力モニターは 20 ms 間隔の通知をそのまま全件流さず、Rust 側で最新値に間引いてから event に載せる（描画側の負荷を抑える）。
-- **src-tauri（Rust backend）**: `eightbitdo-core` のセッションを保持し、既存の BLE 単一所有ロック（per-user flock）と keepalive をそのまま使う。書き込み前の backup・read-back・TOCTOU の検証もここに置き、Web UI を信頼しない。
+- **src-tauri（Rust backend）**: `eightbitdo-core` のセッションを保持し、既存の BLE 単一所有ロック（per-user flock）とアダプティブ keepalive を使う。接続後初回書込前の 1 回だけ自動バックアップ・read-back 検証・operation lock・二重送信防止・記録中の書き込み禁止もここに置き、Web UI を信頼しない（TOCTOU の直前再読込・毎回確認モーダルは行わない）。
 - **eightbitdo-core / eightbitdo-protocol**: 変更しない。モバイル対応で `Transport` の注入契約を足す場合だけ、Tier 3 のレビュー対象になる。
 - **Transport**: デスクトップは `btleplug`。モバイルは WebView の Web Bluetooth に依存できないため、ネイティブ BLE プラグインを実装し、同じ `Transport` トレイトとして core に注入する。
 
 ### 3.2 セキュリティ境界
 
-- Tauri v2 の capability は最小限にする。コマンドは画面の用途ごとに分け、汎用の「任意の BLE 操作」コマンドを作らない。現状は `apps/desktop/src-tauri/capabilities/default.json` の `core:default` だけ（P0 雛形）で、P2 以降に用途別 capability へ分割する。
+- Tauri v2 の capability は最小限にする。コマンドは画面の用途ごとに分け、汎用の「任意の BLE 操作」コマンドを作らない。単一ウィンドウ構成の現時点では `apps/desktop/src-tauri/capabilities/default.json` に最小の `core:default` のみを置き（追加 Tauri プラグインなし）、将来複数ウィンドウへ分割する際に用途別 capability へ分離する。
 - **`fs` / `shell` / `http` プラグインは P2 以降も追加しない。** ファイル選択・保存は Rust 側のダイアログ API（`tauri-plugin-dialog` を使う場合も増やす権限はダイアログに限定）に閉じ、HTTP は Rust 側で行う。WebView に任意パス・任意 URL を渡さない方針を維持する（capability を広げる変更はレビュー Tier 3）。
 - CSP を設定し、外部 URL を WebView に読み込まない。外部リンクは OS のブラウザで開く。**P0 で設定済み**: `apps/desktop/src-tauri/tauri.conf.json` の `app.security.csp` は `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'`（`ipc:` と `http://ipc.localhost` は Tauri v2 の IPC 用）。
 - 書き込みコマンドは、Web UI の確認状態にかかわらず Rust 側で再度検証する（確認済みフラグを IPC で受け取らない）。
@@ -153,24 +153,26 @@ graph TD
 | **P0 決定・足場** | 方針の固定とビルド基盤 | この文書、Tauri v2 / Node LTS / pnpm / Rust のバージョン固定、`apps/desktop` の雛形（Vite + React + TS + Tailwind、**独立クレート**の `src-tauri`、capability 定義）、CI に Web の lint / build job と desktop 専用の Rust job を追加 | Linux で空ウィンドウが起動し、`pnpm build` と `src-tauri` の `cargo check`（ルート workspace とは別に実行）が通る。バージョンと前提パッケージを README に書く |
 | **P1 デザイン** | 見た目と用語の確定 | 用語集（§8）の固定、デザイントークン（色・余白・字・角丸・影）、コンポーネント一覧、6 タブの静的モック、ライト / ダークの要否決定 | §9 のデザイン受け入れ条件を満たす静的 UI がレビューを通る |
 | **P2 デバイス / 入力モニター** | 読み取り経路の移植 | スキャン、接続、version、2768 バイト設定の読み取り、入力モニターの events、ログ表示 | Linux 実機で読み取りと入力モニター表示を確認する。既存 egui 版と表示内容が一致する。**スティック Y 軸は上が正で描画するが、生値の符号は実機で未確認のため、アダプタ層の `Y_SIGN` 定数（`+1` / `−1`）で切替可能にし、実機で 1 回確認してから固定する**（推測で符号を決めない。[DESIGN_TAURI.md](DESIGN_TAURI.md) §5.6.1） |
-| **P3 設定編集 / リマップ** | 書き込み経路の移植（設定） | 設定タブ、22 ボタンのリマップ、プロファイル切替、pre-write backup、read-back、TOCTOU | 既存 CLI / core と同じ検証手順を通る。書き込みを含むためレビュー Tier は [REVIEW_TIERS.md](REVIEW_TIERS.md) のパス別トリガーに従う（write-path は **Tier 3**） |
-| **P4 マクロ** | マクロ編集の移植 | 20 ms 記録、ステップ編集、マクロ書き込み、JSON / TOML の入出力 | 既存の書き込み順序（Header → Save → Erase → Write → Save）と read-back 検証を維持する。**Tier 3** |
-| **P5 書き込み安全機構** | 安全機構の横断化 | 確認ダイアログ、二重送信防止、operation lock、記録中の書き込み禁止、切断時の fail-closed、expected SHA-256 照合 | 書き込み系のコマンドすべてに backup / read-back / TOCTOU が入り、失敗時に何も書いていないことを UI とログで示す。**Tier 3** |
+| **P3 設定編集 / リマップ** | 書き込み経路の移植（設定）と最小安全機構の内包 | 設定タブ、22 ボタンのリマップ、スティック・トリガー・振動・LED の書込、プロファイル切替（`0x0015`）、operation lock / 二重送信防止 / read-back 検証 / 記録中書込禁止 / 接続後初回書込前 1 回だけの自動バックアップ（直近 10 世代）と復元（復元時のみ確認ダイアログ） | 既存 CLI / core と同じ検証手順を通る。TOCTOU（書込直前の全量再読込）と毎回の確認ダイアログは廃止し、確認ダイアログは「バックアップ復元・初期化・将来の OTA」のみに限定する。write-path は **Tier 3** |
+| **P4 マクロ** | マクロ編集の移植と最小安全機構の内包 | 20 ms 記録（連続同一ステップ統合・トリミング・200 ステップ上限）、ステップ編集、マクロ書き込み（`Header → Save → Erase → Write → Save` + read-back）、JSON / TOML 入出力（FS プラグインなし） | 既存の書き込み順序と read-back 検証、P3 共通の軽量安全機構（記録中書込禁止・二重送信防止・初回書込前自動バックアップ）を維持する。216 B 部分書込の `config crc: invalid` は UI 警告を出さず内部ログのみとする。**Tier 3** |
 | **P6 ライセンス / i18n** | 法務表示と言語 | ライセンス画面（アプリの MIT / Apache-2.0 全文と同梱 5 フォントの全文・著作権者行）、用語集の適用、翻訳キーの整備、英語表示 | ライセンス画面の内容が egui 版（#24）と一致する。未翻訳キーが 0。依存追加時は [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md) と [NOTICE](../NOTICE) を更新する |
 | **P7 パッケージ / CI** | 配布物の生成 | Linux AppImage / deb、macOS dmg（署名・公証）、Windows MSI / NSIS、CI matrix、既存 Rust テストの維持 | 各 OS でインストールと起動を確認する。署名・公証の資格情報が無い間は未署名ビルドを成果物にし、その旨を明記する |
 | **P8 モバイル** | Tauri v2 モバイルへの展開 | Tauri v2 の Android / iOS 初期化、ネイティブ BLE プラグイン（Kotlin / Swift）、`Transport` 注入、エミュレータ / 実機確認、APK / AAB / IPA | Android 実機で BLE 読み取りが動く。iOS は macOS + Xcode が使える環境でビルドを確認する（本ホスト不可） |
 
-**状態（2026-11-23、main `ed61961`）**: この計画と `apps/desktop` の P0 / P1 は **PR #32 で main にマージ済み**です。
+**状態（2026-11-29、PR #32 / PR #38）**: P0 / P1 は PR #32 で main にマージ済み、P2 / P3 / P4 は PR #38 で実装済みです（**Tauri P3/P4 の実機 GUI 書き込みは未検証・Tier 3**）。
 
 | フェーズ | 状態 |
 | --- | --- |
-| P0 決定・足場 | **完了**。`apps/desktop` の雛形（Vite + React + TS + Tailwind、独立クレートの `src-tauri`、`capabilities/default.json`、CSP、アイコン）、`.github/workflows/desktop.yml`（web / rust の 2 ジョブ）、バージョン固定（Node `^20.19.0 || >=22.12.0` / pnpm 12.22.0 / Rust 1.90+）を追加済み |
-| P1 デザイン | **完了**。案 C を経て Imported style: Hyperstudio を採用し、トークン・共通コンポーネント・シェル・2 画面（デバイス / 入力モニター）を実装済み。[DESIGN_TAURI.md](DESIGN_TAURI.md) §12 |
-| P2 以降 | **未着手**（BLE 接続・読み取り・入力モニターの実データ・書き込み・OTA・パッケージ・モバイル） |
+| P0 決定・足場 | **完了（PR #32）**。`apps/desktop` の雛形（Vite + React + TS + Tailwind、独立クレートの `src-tauri`、`capabilities/default.json`、CSP、アイコン）、`.github/workflows/desktop.yml`（web / rust の 2 ジョブ）、バージョン固定（Node `^20.19.0 || >=22.12.0` / pnpm 12.22.0 / Rust 1.90+）を追加済み |
+| P1 デザイン | **完了（PR #32）**。案 C・Hyperstudio を経て現行実装は Material Design 3 ライトテーマ（`apps/desktop/src/styles/tokens.css` / `src/design/tokens.ts`）を採用し、トークン・共通コンポーネント・シェル・主要画面を実装済み（[DESIGN_TAURI.md](DESIGN_TAURI.md) §12 参照、旧 Hyperstudio 暗色ユーティリティは廃止） |
+| P2 デバイス / 入力モニター | **実装済み（PR #38）**。BLE スキャン・接続・`0x0007` 入力有効化・単一ループ（100 ms 待機 / 20 ms 監視）・2768 B 読み取り・現在値 / ログ表示を実装 |
+| P3 設定編集 / リマップ | **実装済み・実機 GUI 書き込み未検証（PR #38、Tier 3）**。22 ボタンリマップ・スティック / トリガー / 振動 / LED 編集・`0x0015` プロファイル切替・operation lock・二重送信防止・記録中書込禁止・接続後初回自動バックアップ（直近 10 世代）と復元・読み戻し検証を実装。Mock 検証済み、実機 GUI 書込は未検証 |
+| P4 マクロ | **実装済み・実機 GUI 書き込み未検証（PR #38、Tier 3）**。実時間計測マクロ記録（間引き前全件供給・200 ステップ上限量子化/フォールバック）・1 ms ステップ編集・`Header → Save → Erase → Write → Save` + read-back・JSON / TOML / 共有コード入出力を実装。Mock 検証済み、実機 GUI 書込は未検証 |
+| P6 以降 | **未着手**（ライセンス全文 / i18n、パッケージ / CI 配布物、Tauri v2 モバイル） |
 
 補足:
 
-- この文書は **docs のみ**で、P0 のコード追加は別のコミットで行う。
+- 独立フェーズとしての **P5（書き込み安全機構）は廃止**し、UX を損なわない最小限の安全機構（operation lock / 二重送信防止 / read-back 検証 / 記録中書込禁止 / 接続後の初回書込前 1 回だけの自動バックアップ）を **P3・P4 に内包**する。TOCTOU（書込直前の全量再読込チェック）と毎回の確認ダイアログは廃止し、確認ダイアログは「バックアップ復元・初期化・将来の OTA」のみに限定する。216 B 部分書込の `config crc: invalid` は UI 警告を出さず内部ログのみとする。
 - 各フェーズのレビュー Tier は [REVIEW_TIERS.md](REVIEW_TIERS.md) に従う。CI / workflow / ビルド設定の変更、書き込み経路、モバイルの transport 契約は同ドキュメントのパス別トリガーで判定する。
 - 依存を追加したフェーズでは、[THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md) の更新を同じ PR に含める。ライセンス方針そのものは変更しない。
 
@@ -289,10 +291,11 @@ Tauri 版の UI 文言の**正本は [DESIGN_TAURI.md](DESIGN_TAURI.md) §6.3 �
 
 ### 9.4 安全
 
-- 書き込みの前に必ずバックアップを取り、書き込み後に読み戻し検証する（P3〜P5）。
-- 確認後にデバイスの設定が変わっていた場合は expected SHA-256 の不一致で中止する。
+- 接続後の初回書き込み前に 1 回だけ自動バックアップ（`config.bin` と非空マクロを含む `backup.json`、直近 10 世代保持）を保存し、書き込み後に読み戻し検証する（P3・P4）。
+- TOCTOU（書込直前の全量再読込・expected SHA-256 照合）および毎回の確認ダイアログは廃止し、確認ダイアログは「バックアップ復元・初期化・将来の OTA」のみに限定する。
+- 216 B 部分書込の `config crc: invalid` は UI 警告を出さず内部ログのみに記録する。
 - 記録中は書き込みを禁止する。切断時は書き込みを fail-closed で止める。
-- 二重送信を防ぐ（operation lock）。
+- 二重送信を防ぐ（operation lock / `write_in_progress`）。
 
 ### 9.5 クロスプラットフォーム
 

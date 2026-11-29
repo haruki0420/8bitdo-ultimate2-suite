@@ -5,7 +5,6 @@ import { cn } from "../lib/cn";
 export interface TabItem {
   id: string;
   label: string;
-  /** 対応するパネルの id（`aria-controls`） */
   panelId: string;
 }
 
@@ -16,10 +15,6 @@ export interface TabsProps {
   onChange: (id: string) => void;
 }
 
-/**
- * タブ（Imported style）: 下線 1px だけ。選択時 chalk、非選択 transparent。塗りなし。
- * ← → Home End で移動する（roving tabindex）。
- */
 export function Tabs({ ariaLabel, items, selectedId, onChange }: TabsProps) {
   const move = (event: KeyboardEvent<HTMLDivElement>) => {
     const index = items.findIndex((item) => item.id === selectedId);
@@ -48,9 +43,7 @@ export function Tabs({ ariaLabel, items, selectedId, onChange }: TabsProps) {
       return;
     }
     onChange(next.id);
-    event.currentTarget
-      .querySelector<HTMLElement>(`[data-tab-id="${next.id}"]`)
-      ?.focus();
+    event.currentTarget.querySelector<HTMLElement>(`[data-tab-id="${next.id}"]`)?.focus();
   };
 
   return (
@@ -58,7 +51,7 @@ export function Tabs({ ariaLabel, items, selectedId, onChange }: TabsProps) {
       role="tablist"
       aria-label={ariaLabel}
       onKeyDown={move}
-      className="flex gap-1 border-b border-graphite"
+      className="flex gap-2 overflow-x-auto border-b border-surface-highest"
     >
       {items.map((item) => {
         const selected = item.id === selectedId;
@@ -75,10 +68,10 @@ export function Tabs({ ariaLabel, items, selectedId, onChange }: TabsProps) {
             tabIndex={selected ? 0 : -1}
             onClick={() => onChange(item.id)}
             className={cn(
-              "relative h-tab px-4 text-ui transition-colors duration-90 ease-standard",
+              "relative h-tab cursor-pointer px-4 text-ui font-semibold whitespace-nowrap transition-colors duration-90 ease-standard",
               selected
-                ? "text-chalk after:absolute after:inset-x-0 after:-bottom-px after:h-px after:bg-chalk"
-                : "text-smoke hover:text-chalk",
+                ? "text-primary after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:rounded-t-full after:bg-primary"
+                : "text-on-surface-variant hover:text-on-surface",
             )}
           >
             {item.label}
@@ -97,13 +90,7 @@ export interface TabPanelProps {
 
 export function TabPanel({ id, labelledBy, children }: TabPanelProps) {
   return (
-    <div
-      id={id}
-      role="tabpanel"
-      aria-labelledby={labelledBy}
-      tabIndex={0}
-      className="pt-6"
-    >
+    <div id={id} role="tabpanel" aria-labelledby={labelledBy} tabIndex={0} className="pt-5">
       {children}
     </div>
   );

@@ -1,54 +1,51 @@
 @import "tailwindcss";
 @import "./styles/tokens.css";
 
-/* Tailwind への写像（docs/DESIGN_TAURI.md §12 / docs/design/IMPORTED_STYLE_HYPERSTUDIO.md）。
- * 値は styles/tokens.css で定義した変数を参照するだけで、ここには書きません。 */
 @theme {
-  /* 1180px 未満で右レールを下部へ、1100px 未満で表の補足列を落とす */
   --breakpoint-cols: 68.75rem;
   --breakpoint-rail: 73.75rem;
-  /* 1200px 以上はコンテンツ列を中央寄せにする */
   --breakpoint-wide: 75rem;
 
-  /* 角丸: tags 4 / cards・secondary 8 / icon 99 / 白ピル 9999 */
-  --radius-xs: 4px;
-  --radius-md: 8px;
-  --radius-icon: 99px;
+  /* M3 Shape Scale */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --radius-2xl: 28px;
   --radius-full: 9999px;
 
-  /* タイポグラフィ: 63 / 44 / 34 / 23 / 21 / 18 / 17 / 16 / 14 / 13。
-   * micro 12 はステータスピルと表ヘッダーの mono 専用（Imported style の部品仕様）。 */
-  --text-hero: 3.9375rem;
-  --text-hero--line-height: 4.125rem;
-  --text-display: 2.75rem;
-  --text-display--line-height: 2.875rem;
-  --text-title: 2.125rem;
-  --text-title--line-height: 2.25rem;
-  --text-heading: 1.4375rem;
-  --text-heading--line-height: 1.75rem;
-  --text-subheading: 1.3125rem;
-  --text-subheading--line-height: 1.625rem;
-  --text-lead: 1.125rem;
+  /* Typography Scale */
+  --text-hero: 2.5rem;
+  --text-hero--line-height: 2.875rem;
+  --text-display: 1.75rem;
+  --text-display--line-height: 2.25rem;
+  --text-title: 1.375rem;
+  --text-title--line-height: 1.75rem;
+  --text-heading: 1.25rem;
+  --text-heading--line-height: 1.625rem;
+  --text-subheading: 1.0625rem;
+  --text-subheading--line-height: 1.5rem;
+  --text-lead: 1rem;
   --text-lead--line-height: 1.5rem;
-  --text-dialog: 1.0625rem;
-  --text-dialog--line-height: 1.375rem;
-  --text-body: 1rem;
-  --text-body--line-height: 1.4rem;
-  --text-ui: 0.875rem;
-  --text-ui--line-height: 1.25rem;
-  --text-meta: 0.8125rem;
-  --text-meta--line-height: 1.125rem;
-  --text-micro: 0.75rem;
-  --text-micro--line-height: 1rem;
+  --text-dialog: 1.125rem;
+  --text-dialog--line-height: 1.5rem;
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.35rem;
+  --text-ui: 0.8125rem;
+  --text-ui--line-height: 1.2rem;
+  --text-meta: 0.75rem;
+  --text-meta--line-height: 1.05rem;
+  --text-micro: 0.6875rem;
+  --text-micro--line-height: 0.95rem;
 
-  /* 字間: 大きい見出しだけ負。小さい文字は 0（メタの大文字だけ僅かに開く） */
-  --tracking-hero: -0.011em;
-  --tracking-display: -0.007em;
-  --tracking-title: -0.004em;
+  /* Tracking */
+  --tracking-hero: -0.01em;
+  --tracking-display: -0.006em;
+  --tracking-title: -0.003em;
   --tracking-none: 0em;
-  --tracking-meta: 0.02em;
+  --tracking-meta: 0.015em;
 
-  /* 曲線は 1 本だけ。時間は duration-90 / 160 / 240 を使う */
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
 }
 
@@ -56,7 +53,6 @@
   --font-sans: var(--font-ui);
   --font-mono: var(--font-data);
 
-  /* 寸法 */
   --spacing-topbar: var(--topbar-h);
   --spacing-nav: var(--nav-w);
   --spacing-rail: var(--rail-w);
@@ -71,20 +67,47 @@
   --spacing-stage: var(--stage-h);
   --spacing-stage-short: var(--stage-h-short);
 
-  /* 色 — Imported style の色名をそのままユーティリティにする */
-  --color-obsidian: var(--obsidian);
-  --color-carbon: var(--carbon);
-  --color-graphite: var(--graphite);
-  --color-card-slate: var(--card-slate);
-  --color-iron: var(--iron);
-  --color-smoke: var(--smoke);
-  --color-ash: var(--ash);
-  --color-chalk: var(--chalk);
-  --color-signal-white: var(--signal-white);
-  --color-compass-gold: var(--compass-gold);
-  --color-pulse-green: var(--pulse-green);
-  --color-paper-ink: var(--paper-ink);
-  --color-danger: var(--danger);
+  --color-primary: var(--md-primary);
+  --color-primary-hover: var(--md-primary-hover);
+  --color-on-primary: var(--md-on-primary);
+  --color-primary-container: var(--md-primary-container);
+  --color-on-primary-container: var(--md-on-primary-container);
+  --color-secondary: var(--md-secondary);
+  --color-secondary-container: var(--md-secondary-container);
+  --color-on-secondary-container: var(--md-on-secondary-container);
+
+  --color-surface: var(--md-surface);
+  --color-surface-lowest: var(--md-surface-lowest);
+  --color-surface-low: var(--md-surface-low);
+  --color-surface-container: var(--md-surface-container);
+  --color-surface-high: var(--md-surface-high);
+  --color-surface-highest: var(--md-surface-highest);
+
+  --color-on-surface: var(--md-on-surface);
+  --color-on-surface-variant: var(--md-on-surface-variant);
+  --color-outline: var(--md-outline);
+  --color-outline-variant: var(--md-outline-variant);
+
+  --color-error: var(--md-error);
+  --color-error-hover: var(--md-error-hover);
+  --color-on-error: var(--md-on-error);
+  --color-error-container: var(--md-error-container);
+  --color-on-error-container: var(--md-on-error-container);
+
+  --color-inverse-surface: var(--md-inverse-surface);
+  --color-inverse-on-surface: var(--md-inverse-on-surface);
+
+  --color-stage-surface: var(--md-stage-surface);
+  --color-stage-well: var(--md-stage-well);
+  --color-stage-border: var(--md-stage-border);
+  --color-stage-on-surface: var(--md-stage-on-surface);
+  --color-stage-muted: var(--md-stage-muted);
+
+  --color-live: var(--md-live);
+  --color-stage-live: var(--md-stage-live);
+  --color-warning: var(--md-warning);
+  --color-warning-container: var(--md-warning-container);
+  --color-on-warning-container: var(--md-on-warning-container);
 }
 
 @layer base {
@@ -97,13 +120,12 @@
   body {
     margin: 0;
     overflow: hidden;
-    background-color: var(--obsidian);
-    color: var(--smoke);
+    background-color: var(--md-surface);
+    color: var(--md-on-surface);
     font-family: var(--font-ui);
-    font-size: 1rem;
-    line-height: 1.4rem;
+    font-size: 0.875rem;
+    line-height: 1.35rem;
     font-weight: 400;
-    /* 和文の折り返しを行頭・行末の禁則で制御する */
     line-break: strict;
     -webkit-font-smoothing: antialiased;
   }
@@ -113,47 +135,78 @@
   h3,
   h4 {
     margin: 0;
-    color: var(--chalk);
-    font-weight: 400;
-  }
-
-  /* 見出しの階層はサイズとトラッキングだけで作る（weight 400 固定） */
-  h1 {
-    font-size: 2.75rem;
-    line-height: 2.875rem;
-    letter-spacing: -0.007em;
+    color: var(--md-on-surface);
   }
 
   ::selection {
-    background-color: var(--chalk);
-    color: var(--obsidian);
+    background-color: var(--md-primary-container);
+    color: var(--md-on-primary-container);
   }
 
-  /* キーボードフォーカスは 1px chalk の輪郭で必ず見せる（影は使わない） */
   :focus-visible {
-    outline: 1px solid var(--chalk);
+    outline: 2px solid var(--md-primary);
     outline-offset: 2px;
   }
 
-  /* 数値は等幅で桁を揃える */
   .font-mono {
     font-variant-numeric: tabular-nums;
   }
 
   :root {
-    caret-color: var(--chalk);
+    caret-color: var(--md-primary);
     scrollbar-width: thin;
-    scrollbar-color: var(--iron) transparent;
+    scrollbar-color: var(--md-outline-variant) transparent;
   }
 
   dialog::backdrop {
     background: var(--overlay);
   }
+
+  input[type="range"].m3-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 16px;
+    background: transparent;
+    outline: none;
+    cursor: pointer;
+  }
+
+  input[type="range"].m3-slider::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 9999px;
+    background: var(--md-primary-container);
+  }
+
+  input[type="range"].m3-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    margin-top: -8px;
+    width: 20px;
+    height: 20px;
+    border-radius: 9999px;
+    background: var(--md-primary);
+    border: 3px solid var(--md-surface-lowest);
+    cursor: pointer;
+  }
+
+  input[type="range"].m3-slider::-moz-range-track {
+    height: 4px;
+    border-radius: 9999px;
+    background: var(--md-primary-container);
+  }
+
+  input[type="range"].m3-slider::-moz-range-thumb {
+    width: 20px;
+    height: 20px;
+    border-radius: 9999px;
+    background: var(--md-primary);
+    border: 3px solid var(--md-surface-lowest);
+    cursor: pointer;
+  }
 }
 
 @layer components {
-  /* ネイティブ <dialog> の寸法だけをここで計算する。
-   * 幅 480 / 確認用 560、高さは画面 - 64px、本文だけスクロール、影なし。 */
   .app-dialog {
     margin: auto;
     border: 0;
@@ -168,7 +221,6 @@
   }
 }
 
-/* 入場アニメーションはダイアログとトーストだけ。opacity と translateY のみを動かす。 */
 @keyframes padbench-pop-in {
   from {
     opacity: 0;

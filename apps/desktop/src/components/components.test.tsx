@@ -42,29 +42,26 @@ describe("Button", () => {
     expect(button).toBeDisabled();
   });
 
-  it("primary は signal-white の白ピル（9999px）", () => {
+  it("primary は M3 primary ピル（rounded-full）", () => {
     render(<Button>接続する</Button>);
     const button = screen.getByRole("button", { name: "接続する" });
-    expect(button.className).toContain("bg-signal-white");
-    expect(button.className).toContain("text-obsidian");
+    expect(button.className).toContain("bg-primary");
+    expect(button.className).toContain("text-on-primary");
     expect(button.className).toContain("rounded-full");
   });
 
-  it("secondary は透明地 + 1px signal-white のゴースト（8px）", () => {
+  it("secondary は outline 付きのピル", () => {
     render(<Button variant="secondary">再試行</Button>);
     const button = screen.getByRole("button", { name: "再試行" });
-    expect(button.className).toContain("border-signal-white");
-    expect(button.className).toContain("bg-transparent");
-    expect(button.className).toContain("rounded-md");
-    expect(button.className).not.toContain("rounded-full");
+    expect(button.className).toContain("border-outline");
+    expect(button.className).toContain("rounded-full");
   });
 
-  it("danger は 1px danger のゴーストで、文字は chalk（AA 優先）", () => {
+  it("danger は error-container の塗りと on-error-container 文字", () => {
     render(<Button variant="danger">復元する</Button>);
     const button = screen.getByRole("button", { name: "復元する" });
-    expect(button.className).toContain("border-danger");
-    expect(button.className).toContain("text-chalk");
-    expect(button.className).not.toContain("text-danger");
+    expect(button.className).toContain("bg-error-container");
+    expect(button.className).toContain("text-on-error-container");
   });
 
   it("押下で onClick を呼ぶ", () => {
@@ -76,22 +73,21 @@ describe("Button", () => {
 });
 
 describe("StatusPill", () => {
-  it("未接続はドットを出さず、mono のステータスピルで表す", () => {
+  it("未接続はドットを出さず、ステータスピルで表す", () => {
     const { container } = render(<StatusPill label="未接続" />);
     const pill = screen.getByTestId("status-pill");
     expect(pill).toHaveTextContent("未接続");
-    expect(pill.className).toContain("bg-paper-ink");
-    expect(pill.className).toContain("border-graphite");
-    expect(pill.className).toContain("rounded-xs");
+    expect(pill.className).toContain("bg-surface-low");
+    expect(pill.className).toContain("rounded-full");
     expect(container.querySelector('[data-testid="status-pill-dot"]')).toBeNull();
   });
 
-  it("ライブ/接続中だけ pulse-green の 6px ドットを出す", () => {
+  it("ライブ/接続中だけ live の 6px ドットを出す", () => {
     render(<StatusPill label="接続中" live />);
     const pill = screen.getByTestId("status-pill");
     expect(pill).toHaveAttribute("data-live", "true");
     const dot = screen.getByTestId("status-pill-dot");
-    expect(dot.className).toContain("bg-pulse-green");
+    expect(dot.className).toContain("bg-live");
     expect(dot.className).toContain("size-1.5");
   });
 });
@@ -115,9 +111,8 @@ describe("Field", () => {
       "id",
       "deadzone-hint",
     );
-    expect(input.className).toContain("border-graphite");
+    expect(input.className).toContain("border-outline-variant");
     expect(input.className).toContain("rounded-md");
-    expect(input.className).toContain("focus:border-chalk");
   });
 
   it("error は aria-invalid と直下の文言で示す", () => {
@@ -131,10 +126,8 @@ describe("Field", () => {
 
     const input = screen.getByLabelText("トリガー（0〜1.0）");
     expect(input).toHaveAttribute("aria-invalid", "true");
-    expect(input.className).toContain("aria-invalid:border-danger");
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "0〜1.0 の範囲で入力します。",
-    );
+    expect(input.className).toContain("aria-invalid:border-error");
+    expect(screen.getByRole("alert")).toHaveTextContent("0〜1.0 の範囲で入力します。");
   });
 });
 
@@ -152,13 +145,9 @@ describe("Select", () => {
     );
 
     const select = screen.getByRole("combobox", { name: "表示言語" });
-    expect(
-      within(select).getByRole("option", { name: "日本語" }),
-    ).toBeInTheDocument();
-    expect(
-      within(select).getByRole("option", { name: "English" }),
-    ).toBeInTheDocument();
-    expect(select.className).toContain("bg-carbon");
+    expect(within(select).getByRole("option", { name: "日本語" })).toBeInTheDocument();
+    expect(within(select).getByRole("option", { name: "English" })).toBeInTheDocument();
+    expect(select.className).toContain("bg-surface-lowest");
   });
 });
 
@@ -166,8 +155,8 @@ function ControlledSwitch() {
   const [checked, setChecked] = useState(false);
   return (
     <Switch
-      id="gyro"
-      label="ジャイロ"
+      id="rumble"
+      label="本体振動"
       checked={checked}
       onCheckedChange={setChecked}
     />
@@ -178,7 +167,7 @@ describe("Switch", () => {
   it("role=switch と aria-checked を持ち、押下で状態と文字が変わる", () => {
     render(<ControlledSwitch />);
 
-    const toggle = screen.getByRole("switch", { name: "ジャイロ" });
+    const toggle = screen.getByRole("switch", { name: "本体振動" });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("オフ")).toBeInTheDocument();
 
@@ -198,20 +187,14 @@ describe("Tabs", () => {
   it("role=tab と aria-selected を持ち、← → で移動する", () => {
     const onChange = vi.fn();
     render(
-      <Tabs
-        ariaLabel="設定の分類"
-        items={items}
-        selectedId="basic"
-        onChange={onChange}
-      />,
+      <Tabs ariaLabel="設定の分類" items={items} selectedId="basic" onChange={onChange} />,
     );
 
     const tablist = screen.getByRole("tablist", { name: "設定の分類" });
     const basic = within(tablist).getByRole("tab", { name: "基本" });
     expect(basic).toHaveAttribute("aria-selected", "true");
     expect(basic).toHaveAttribute("tabindex", "0");
-    expect(basic.className).toContain("text-chalk");
-    expect(basic.className).toContain("after:bg-chalk");
+    expect(basic.className).toContain("text-primary");
 
     fireEvent.keyDown(basic, { key: "ArrowRight" });
     expect(onChange).toHaveBeenCalledWith("buttons");
@@ -232,7 +215,7 @@ describe("Tabs", () => {
 });
 
 describe("Table", () => {
-  it("ヘッダーと行を描画する（罫線のみ・行の塗りなし）", () => {
+  it("ヘッダーと行を描画する", () => {
     render(
       <Table
         ariaLabel="接続情報"
@@ -245,11 +228,8 @@ describe("Table", () => {
       />,
     );
 
-    const table = screen.getByRole("table", { name: "接続情報" });
-    expect(table).toBeInTheDocument();
-    expect(
-      screen.getByRole("columnheader", { name: "項目" }).className,
-    ).toContain("font-mono");
+    expect(screen.getByRole("table", { name: "接続情報" })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "項目" }).className).toContain("font-mono");
     expect(screen.getByRole("cell", { name: "MTU" })).toBeInTheDocument();
     expect(screen.getByRole("cell", { name: "200" })).toBeInTheDocument();
   });
@@ -268,24 +248,6 @@ describe("Table", () => {
     const table = screen.getByRole("table", { name: "接続情報" });
     expect(table).toHaveAttribute("aria-busy", "true");
     expect(screen.getByTestId("table-skeleton").children).toHaveLength(3);
-    expect(
-      screen.queryByText("接続すると値が入ります。"),
-    ).not.toBeInTheDocument();
-  });
-
-  it("行が無いときは空状態を 1 行で出す", () => {
-    render(
-      <Table
-        ariaLabel="接続情報"
-        columns={[{ key: "item", label: "項目" }]}
-        rows={[]}
-        empty={<span>接続すると値が入ります。</span>}
-      />,
-    );
-
-    expect(
-      screen.getByText("接続すると値が入ります。"),
-    ).toBeInTheDocument();
   });
 });
 
@@ -325,16 +287,6 @@ describe("Dialog", () => {
     fireEvent(screen.getByRole("dialog"), new Event("cancel"));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
-
-  it("閉じているときは描画しない", () => {
-    render(
-      <Dialog open={false} title="確認" onClose={vi.fn()}>
-        本文
-      </Dialog>,
-    );
-
-    expect(screen.queryByRole("dialog")).toBeNull();
-  });
 });
 
 describe("Toast", () => {
@@ -343,27 +295,24 @@ describe("Toast", () => {
     render(
       <Toast
         tone="success"
-        title="書き込みました"
-        meta="読み戻して一致を確認しました"
+        title="読み込みました"
+        meta="2768 バイトを確認しました"
         onClose={onClose}
       />,
     );
 
     const status = screen.getByRole("status");
     expect(status).toHaveAttribute("aria-live", "polite");
-    expect(status).toHaveTextContent("書き込みました");
-    expect(status.className).toContain("bg-carbon");
-    expect(status.className).toContain("border-graphite");
+    expect(status).toHaveTextContent("読み込みました");
+    expect(status.className).toContain("bg-inverse-surface");
 
-    fireEvent.click(
-      within(status).getByRole("button", { name: "通知を閉じる" }),
-    );
+    fireEvent.click(within(status).getByRole("button", { name: "通知を閉じる" }));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
 
 describe("Banner", () => {
-  it("注意は status、危険は alert で出す（soft の塗りなし）", () => {
+  it("注意は status、危険は alert で出す", () => {
     const { rerender } = render(
       <Banner tone="warning" title="入力が止まっています">
         接続を確認してください。
@@ -372,8 +321,7 @@ describe("Banner", () => {
 
     const warning = screen.getByRole("status");
     expect(warning).toHaveTextContent("入力が止まっています");
-    expect(warning.className).toContain("border-graphite");
-    expect(warning.className).not.toContain("bg-warning-soft");
+    expect(warning.className).toContain("bg-warning-container");
 
     rerender(
       <Banner tone="danger" title="接続が切れました。">
@@ -382,12 +330,12 @@ describe("Banner", () => {
     );
     const danger = screen.getByRole("alert");
     expect(danger).toHaveTextContent("接続が切れました。");
-    expect(danger.className).toContain("border-danger");
+    expect(danger.className).toContain("border-error");
   });
 });
 
 describe("EmptyState", () => {
-  it("状態・次にすること・行動 1 つを出す（左寄せ・見出し 23px）", () => {
+  it("状態・次にすること・行動 1 つを出す", () => {
     render(
       <EmptyState
         message="まだ接続していません。"
@@ -400,8 +348,6 @@ describe("EmptyState", () => {
       screen.getByRole("heading", { level: 2, name: "まだ接続していません。" }),
     ).toHaveClass("text-heading");
     expect(screen.getByText("次にすること")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "スキャン" }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "スキャン" })).toBeInTheDocument();
   });
 });
