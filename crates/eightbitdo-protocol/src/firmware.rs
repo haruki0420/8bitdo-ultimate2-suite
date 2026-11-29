@@ -223,8 +223,7 @@ impl<'a> FirmwareContainer<'a> {
             if header.payload_len == 0 {
                 return Err(Error::EmptyFirmwareImage);
             }
-            if u64::from(header.base_addr) + u64::from(header.payload_len)
-                > u64::from(u32::MAX) + 1
+            if u64::from(header.base_addr) + u64::from(header.payload_len) > u64::from(u32::MAX) + 1
             {
                 return Err(Error::AddressOverflow {
                     base: header.base_addr,
@@ -232,12 +231,11 @@ impl<'a> FirmwareContainer<'a> {
                 });
             }
 
-            let payload_len = usize::try_from(header.payload_len).map_err(|_| {
-                Error::PayloadTooLarge {
+            let payload_len =
+                usize::try_from(header.payload_len).map_err(|_| Error::PayloadTooLarge {
                     max: usize::MAX,
                     actual: usize::MAX,
-                }
-            })?;
+                })?;
             let payload_start = cursor + SECTION_HEADER_SIZE;
             let section_total =
                 SECTION_HEADER_SIZE

@@ -1827,6 +1827,9 @@ mod tests {
             }
             assert_eq!(before, after, "byte {i:#X} changed unexpectedly");
         }
-        assert_eq!(config.macro_record(Slot::S2, MacroIndex::M3), MacroRecord::default());
+        assert_eq!(
+            config.macro_record(Slot::S2, MacroIndex::M3),
+            MacroRecord::default()
+        );
     }
 }

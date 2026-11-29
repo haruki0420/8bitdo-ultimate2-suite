@@ -220,19 +220,17 @@ pub fn prepend_hid_report_id_zero(wire: &[u8; USB_WIRE_REPORT_SIZE]) -> [u8; USB
     out
 }
 
-fn write_usb_report_bytes(
-    dst: &mut [u8],
-    prefix: [u8; 2],
-    header: &CustomHeader,
-    payload: &[u8],
-) {
+fn write_usb_report_bytes(dst: &mut [u8], prefix: [u8; 2], header: &CustomHeader, payload: &[u8]) {
     dst[0] = prefix[0];
     dst[1] = prefix[1];
     dst[2..2 + HEADER_SIZE].copy_from_slice(&header.to_bytes());
     dst[2 + HEADER_SIZE..2 + HEADER_SIZE + payload.len()].copy_from_slice(payload);
 }
 
-fn encode_usb_wire_payloadless(prefix: [u8; 2], header: &CustomHeader) -> [u8; USB_WIRE_REPORT_SIZE] {
+fn encode_usb_wire_payloadless(
+    prefix: [u8; 2],
+    header: &CustomHeader,
+) -> [u8; USB_WIRE_REPORT_SIZE] {
     let mut out = [0u8; USB_WIRE_REPORT_SIZE];
     write_usb_report_bytes(&mut out, prefix, header, &[]);
     out

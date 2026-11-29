@@ -1428,10 +1428,7 @@ pub mod boot {
     /// # Errors
     ///
     /// Returns [`crate::error::Error::EmptyFirmwareImage`] when `image_len == 0`.
-    pub fn usb_write_version(
-        image_len: u32,
-        version: u32,
-    ) -> Result<Request, crate::error::Error> {
+    pub fn usb_write_version(image_len: u32, version: u32) -> Result<Request, crate::error::Error> {
         if image_len == 0 {
             return Err(crate::error::Error::EmptyFirmwareImage);
         }
@@ -2627,7 +2624,10 @@ mod tests {
         ));
         assert!(matches!(
             boot::usb_write_firmware_chunk(0, 0x100, &[0u8; 47]),
-            Err(Error::PayloadTooLarge { max: 46, actual: 47 })
+            Err(Error::PayloadTooLarge {
+                max: 46,
+                actual: 47
+            })
         ));
         assert!(matches!(
             boot::usb_write_firmware_chunk(0, 0, &[0u8; 46]),
