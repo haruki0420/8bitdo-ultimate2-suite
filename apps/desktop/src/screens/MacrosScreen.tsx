@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useRef, useState, type ChangeEvent } from "react";
 
 import {
   Banner,
   Button,
   CopyIcon,
   Dialog,
+  EmptyState,
   Field,
   PlusIcon,
   Switch,
@@ -14,6 +15,7 @@ import {
   MACRO_BUTTONS,
   decodeMacroShareCode,
   encodeMacroShareCode,
+  macroStepDtosToUi,
   roleLabel,
   serializeMacroToml,
   type UiMacro,
@@ -22,8 +24,16 @@ import {
 } from "../data/controller";
 import type { MacroLibraryItem } from "../data/demo-state";
 import { cn } from "../lib/cn";
+import type { MacroImportDto, RecordingStatusEvent } from "../lib/connection";
 
 export interface MacrosScreenProps {
+  connected?: boolean;
+  isDemoPreview?: boolean;
+  hasDeviceState?: boolean;
+  readingState?: boolean;
+  writing?: boolean;
+  recording?: boolean;
+  recordingStatus?: RecordingStatusEvent | null;
   profiles: UiProfile[];
   activeSlotIndex: number;
   onSelectSlot: (idx: number) => void;
@@ -32,6 +42,12 @@ export interface MacrosScreenProps {
   onSaveToLibrary: (macro: UiMacro) => void;
   onDeleteFromLibrary: (id: string) => void;
   onNotify: (tone: "success" | "warning" | "danger", title: string, meta?: string) => void;
+  onStartRecording?: () => void;
+  onStopRecording?: (slotIndex: number, macroIndex: number) => void;
+  onWriteMacro?: (slotIndex: number, macroIndex: number, macro: UiMacro) => void;
+  onImportMacroText?: (text: string) => Promise<MacroImportDto>;
+  onExportMacroFormat?: (format: "json" | "toml", macro: UiMacro) => Promise<string>;
+  onReadState?: () => void;
 }
 
 const TRIGGER_OPTIONS = ["none", "PL", "PR", "L4", "R4", "L3", "R3"] as const;
@@ -42,7 +58,32 @@ function cloneSteps(steps: readonly UiMacroStep[]): UiMacroStep[] {
   return steps.map((s) => ({ ...s, keys: [...s.keys] }));
 }
 
+function clampByte(rawValue: string, fallback: number): number {
+  const parsed = Number(rawValue);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(0, Math.min(255, Math.round(parsed)));
+}
+
+function triggerBlobDownload(filename: string, content: string, mimeType: string) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
 export function MacrosScreen({
+  connected = true,
+  isDemoPreview = true,
+  hasDeviceState = true,
+  readingState = false,
+  writing = false,
+  recording = false,
+  recordingStatus = null,
   profiles,
   activeSlotIndex,
   onSelectSlot,
@@ -51,6 +92,12 @@ export function MacrosScreen({
   onSaveToLibrary,
   onDeleteFromLibrary,
   onNotify,
+  onStartRecording,
+  onStopRecording,
+  onWriteMacro,
+  onImportMacroText,
+  onExportMacroFormat,
+  onReadState,
 }: MacrosScreenProps) {
   const [activeMacroIdx, setActiveMacroIdx] = useState(0);
   const [shareOpen, setShareOpen] = useState(false);
@@ -58,6 +105,26 @@ export function MacrosScreen({
   const [importText, setImportText] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
   const [triggerModalOpen, setTriggerModalOpen] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  if (!isDemoPreview && connected && !hasDeviceState) {
+    return (
+      <div className="space-y-6">
+        <h1 className="text-display font-normal tracking-display text-on-surface">マクロ</h1>
+        <EmptyState
+          message="コントローラの設定データをまだ読み込めていません。"
+          instruction="接続中のコントローラから 2768 バイトの設定とマクロを読み込んでから編集してください。"
+          action={
+            onReadState ? (
+              <Button onClick={onReadState} loading={readingState}>
+                現在値を読み込む
+              </Button>
+            ) : undefined
+          }
+        />
+      </div>
+    );
+  }
 
   const profile = profiles[activeSlotIndex] ?? profiles[0];
   if (!profile) return null;
@@ -65,6 +132,19 @@ export function MacrosScreen({
   const macros = profile.macros;
   const macro = macros[activeMacroIdx] ?? macros[0];
   if (!macro) return null;
+
+  const isEmptyDeviceSlot =
+    !isDemoPreview &&
+    connected &&
+    (macro.maxStepsFromDevice === 0 || macro.maxStepsFromDevice === 0xffff);
+  const writeDisabled = (!isDemoPreview && !connected) || recording || writing || isEmptyDeviceSlot;
+  const writeDisabledReason = !isDemoPreview && !connected
+    ? "先にコントローラへ接続してください。"
+    : recording
+      ? "記録中は書き込めません。先に「記録を停止」を押してください。"
+      : isEmptyDeviceSlot
+        ? "空枠への新規作成は未対応です。"
+        : undefined;
 
   const updateMacro = (updater: (prev: UiMacro) => UiMacro) => {
     onUpdateProfile(activeSlotIndex, (prev) => ({
@@ -75,10 +155,10 @@ export function MacrosScreen({
 
   const totalDurationMs = macro.steps.reduce((sum, s) => sum + s.ms, 0);
 
-  const addStep = () => {
+  const addStep = (waitOnly = false) => {
     updateMacro((prev) => {
       if (prev.steps.length >= 200) return prev;
-      const ms = prev.useUniformInterval ? prev.uniformIntervalMs : 50;
+      const ms = waitOnly ? 100 : prev.useUniformInterval ? prev.uniformIntervalMs : 50;
       return {
         ...prev,
         steps: [
@@ -106,6 +186,19 @@ export function MacrosScreen({
     updateMacro((prev) => ({
       ...prev,
       steps: prev.steps.map((s, idx) => (idx === stepIndex ? { ...s, ms: clamped } : s)),
+    }));
+  };
+
+  const updateStepAxis = (
+    stepIndex: number,
+    field: "lx" | "ly" | "rx" | "ry" | "lt" | "rt",
+    rawValue: string,
+  ) => {
+    updateMacro((prev) => ({
+      ...prev,
+      steps: prev.steps.map((s, idx) =>
+        idx === stepIndex ? { ...s, [field]: clampByte(rawValue, s[field]) } : s,
+      ),
     }));
   };
 
@@ -157,11 +250,33 @@ export function MacrosScreen({
     }
   };
 
-  const handleImport = () => {
-    const res = decodeMacroShareCode(importText);
+  const applyImportedText = async (rawText: string): Promise<boolean> => {
+    if (onImportMacroText && !isDemoPreview) {
+      try {
+        const dto = await onImportMacroText(rawText);
+        updateMacro((prev) => ({
+          ...prev,
+          name: dto.name,
+          cycles: dto.cyclesNum,
+          intervalMs: dto.intervalMs,
+          trigger: dto.triggerName === "None" ? "none" : dto.triggerName,
+          steps: macroStepDtosToUi(dto.steps),
+        }));
+        onNotify("success", `M${macro.id} へ「${dto.name}」を取り込みました`);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setImportError(msg);
+        onNotify("danger", "マクロの取り込みに失敗しました", msg);
+        return false;
+      }
+    }
+
+    const res = decodeMacroShareCode(rawText);
     if (!res.ok) {
       setImportError(res.error);
-      return;
+      onNotify("danger", "マクロの取り込みに失敗しました", res.error);
+      return false;
     }
     updateMacro((prev) => ({
       ...prev,
@@ -170,10 +285,55 @@ export function MacrosScreen({
       intervalMs: res.macro.intervalMs,
       steps: cloneSteps(res.macro.steps),
     }));
-    setImportError(null);
-    setImportText("");
-    setShareOpen(false);
     onNotify("success", `M${macro.id} へ「${res.macro.name}」を取り込みました`);
+    return true;
+  };
+
+  const handleImport = async () => {
+    const ok = await applyImportedText(importText);
+    if (ok) {
+      setImportError(null);
+      setImportText("");
+      setShareOpen(false);
+    }
+  };
+
+  const handleFileSelected = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    const text = await file.text();
+    await applyImportedText(text);
+  };
+
+  const handleDownloadExport = async (format: "json" | "toml") => {
+    try {
+      const content =
+        onExportMacroFormat && !isDemoPreview
+          ? await onExportMacroFormat(format, macro)
+          : format === "json"
+            ? JSON.stringify(
+                {
+                  name: macro.name,
+                  cycles_num: macro.cycles,
+                  interval_ms: macro.intervalMs,
+                  steps: macro.steps,
+                },
+                null,
+                2,
+              )
+            : serializeMacroToml(macro);
+      const safeName = (macro.name || `macro-${macro.id}`).replace(/[^a-zA-Z0-9_-]+/g, "_");
+      triggerBlobDownload(
+        `${safeName}.${format}`,
+        content,
+        format === "json" ? "application/json" : "application/toml",
+      );
+      onNotify("success", `${format.toUpperCase()} ファイルを保存しました`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onNotify("danger", "ファイル出力に失敗しました", msg);
+    }
   };
 
   return (
@@ -182,7 +342,7 @@ export function MacrosScreen({
         <div>
           <h1 className="text-display font-normal tracking-display text-on-surface">マクロ</h1>
           <p className="mt-1 text-body text-on-surface-variant">
-            スロット M1〜M4 の 1 ms 解像度・10 バイトステップ（ボタン 16 種＋8-bit アナログ）と共有コード・TOML/JSON を管理します。
+            スロット M1〜M4 の 1 ms 解像度・10 バイトステップ（ボタン 16 種＋8-bit アナログ）、20 ms 入力記録、JSON / TOML 入出力を管理します。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -204,15 +364,15 @@ export function MacrosScreen({
         </div>
       </div>
 
-      <Banner tone="info" title="P2 読み取り専用プレビュー">
-        実機への書き込み（ヘッダ 0x0001 → Save → 消去 0x0104 → Write 0x0103 → Save）およびリアルタイム入力記録は P4 で有効化します。
-      </Banner>
-
       {/* M1〜M4 スロット切替 */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {macros.map((m, idx) => {
           const selected = idx === activeMacroIdx;
           const msSum = m.steps.reduce((acc, s) => acc + s.ms, 0);
+          const empty =
+            !isDemoPreview &&
+            connected &&
+            (m.maxStepsFromDevice === 0 || m.maxStepsFromDevice === 0xffff);
           return (
             <button
               key={m.id}
@@ -228,7 +388,7 @@ export function MacrosScreen({
               <div className="flex items-center justify-between gap-2">
                 <span className="font-mono text-meta font-semibold text-primary">M{m.id}</span>
                 <span className="rounded-xs bg-surface-container px-2 py-0.5 font-mono text-micro text-on-surface-variant">
-                  起動: {m.trigger === "none" ? "なし" : roleLabel(m.trigger, true)}
+                  {empty ? "空枠" : `起動: ${m.trigger === "none" ? "なし" : roleLabel(m.trigger, true)}`}
                 </span>
               </div>
               <p className="mt-1 truncate text-ui font-semibold text-on-surface">{m.name}</p>
@@ -239,6 +399,12 @@ export function MacrosScreen({
           );
         })}
       </div>
+
+      {isEmptyDeviceSlot && (
+        <Banner tone="warning" title="空枠への新規作成は未対応です">
+          P{profile.id} M{macro.id} はコントローラ上で未登録（空枠）のため書き込めません。既存のマクロ枠を選択してください。
+        </Banner>
+      )}
 
       {/* メタデータ＋均一間隔＋操作バー */}
       <section className="space-y-4 rounded-xl border border-surface-highest bg-surface-lowest p-5">
@@ -251,15 +417,36 @@ export function MacrosScreen({
               合計 {totalDurationMs} ms / {macro.steps.length} ステップ（Flash 最大 200 ステップ・10 B/ステップ）
             </p>
           </div>
-          <div className="flex flex-wrap gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled
-              disabledReason="リアルタイム入力記録は P4 で実装します。"
-            >
-              入力記録開始
-            </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {recording ? (
+              <>
+                <span className="rounded-xs bg-error-container px-2.5 py-1 font-mono text-micro font-semibold text-on-error-container">
+                  記録中: {recordingStatus?.steps ?? 0} ステップ / {recordingStatus?.totalMs ?? 0} ms
+                </span>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  onClick={() => onStopRecording?.(activeSlotIndex, activeMacroIdx)}
+                >
+                  記録を停止
+                </Button>
+              </>
+            ) : (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={(!isDemoPreview && !connected) || writing || !onStartRecording}
+                disabledReason={
+                  !isDemoPreview && !connected
+                    ? "先にコントローラへ接続してください。"
+                    : undefined
+                }
+                onClick={() => onStartRecording?.()}
+              >
+                記録を開始
+              </Button>
+            )}
+
             <Button
               variant="tonal"
               size="sm"
@@ -273,6 +460,27 @@ export function MacrosScreen({
             <Button
               variant="secondary"
               size="sm"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              ファイルから読み込む
+            </Button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,.toml,.txt"
+              aria-label="マクロファイルを選択"
+              onChange={handleFileSelected}
+              className="hidden"
+            />
+            <Button variant="secondary" size="sm" onClick={() => handleDownloadExport("json")}>
+              JSON 保存
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => handleDownloadExport("toml")}>
+              TOML 保存
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={() => {
                 setImportError(null);
                 setShareOpen(true);
@@ -281,6 +489,17 @@ export function MacrosScreen({
               <CopyIcon />
               共有・JSON/TOML
             </Button>
+            {onWriteMacro && (
+              <Button
+                size="sm"
+                loading={writing}
+                disabled={writeDisabled}
+                disabledReason={writeDisabledReason}
+                onClick={() => onWriteMacro(activeSlotIndex, activeMacroIdx, macro)}
+              >
+                コントローラへ書き込む
+              </Button>
+            )}
           </div>
         </div>
 
@@ -371,12 +590,27 @@ export function MacrosScreen({
 
         {/* ステップ一覧 */}
         <div className="space-y-3">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <h3 className="text-subheading font-medium text-on-surface">ステップタイムライン</h3>
-            <Button size="sm" onClick={addStep} disabled={macro.steps.length >= 200}>
-              <PlusIcon />
-              ステップ追加
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => addStep(true)}
+                disabled={macro.steps.length >= 200}
+              >
+                <PlusIcon />
+                待機追加
+              </Button>
+              <Button
+                size="sm"
+                onClick={() => addStep(false)}
+                disabled={macro.steps.length >= 200}
+              >
+                <PlusIcon />
+                ステップ追加
+              </Button>
+            </div>
           </div>
 
           <div className="space-y-2.5">
@@ -386,7 +620,7 @@ export function MacrosScreen({
                 className="rounded-lg border border-surface-highest bg-surface-low p-3.5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
                     <span className="font-mono text-meta font-semibold text-primary">
                       #{idx + 1}
                     </span>
@@ -403,9 +637,31 @@ export function MacrosScreen({
                       />
                       <span>ms</span>
                     </label>
-                    <span className="rounded-xs bg-surface-container px-2 py-0.5 font-mono text-micro text-on-surface-variant">
-                      L({step.lx},{step.ly}) R({step.rx},{step.ry}) LT:{step.lt} RT:{step.rt}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-micro text-on-surface-variant">
+                      {(
+                        [
+                          ["lx", "LX"],
+                          ["ly", "LY"],
+                          ["rx", "RX"],
+                          ["ry", "RY"],
+                          ["lt", "LT"],
+                          ["rt", "RT"],
+                        ] as const
+                      ).map(([field, label]) => (
+                        <label key={field} className="inline-flex items-center gap-1">
+                          <span>{label}</span>
+                          <input
+                            aria-label={`ステップ ${idx + 1} の ${label}`}
+                            type="number"
+                            min={0}
+                            max={255}
+                            value={step[field]}
+                            onChange={(e) => updateStepAxis(idx, field, e.target.value)}
+                            className="h-control-sm w-16 rounded-xs border border-outline-variant bg-surface-lowest px-1.5 font-mono text-micro text-on-surface"
+                          />
+                        </label>
+                      ))}
+                    </div>
                   </div>
                   <Button
                     variant="secondary"
@@ -481,7 +737,7 @@ export function MacrosScreen({
                       onNotify("success", `「${item.name}」を M${macro.id} に読み込みました`);
                     }}
                   >
-                    M{macro.id} へ読込
+                    M{macro.id} へ読み込み
                   </Button>
                   <Button
                     variant="secondary"
@@ -583,7 +839,7 @@ export function MacrosScreen({
               htmlFor="macro-import-textarea"
               className="block font-mono text-micro font-semibold text-on-surface-variant"
             >
-              共有コード（PADBENCH-M1:...）または JSON を取り込む
+              共有コード（PADBENCH-M1:...）、JSON、または TOML を取り込む
             </label>
             <textarea
               id="macro-import-textarea"
@@ -592,7 +848,7 @@ export function MacrosScreen({
                 setImportText(e.target.value);
                 setImportError(null);
               }}
-              placeholder="PADBENCH-M1:... または JSON を貼り付け"
+              placeholder="PADBENCH-M1:... / JSON / TOML を貼り付け"
               rows={3}
               className="w-full rounded-md border border-outline-variant bg-surface-lowest p-3 font-mono text-micro text-on-surface"
             />

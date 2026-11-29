@@ -1,7 +1,9 @@
 use serde::Serialize;
 
+pub mod backup;
 pub mod ble;
 pub mod dto;
+pub mod recorder;
 
 /// Display name of the application (kept in sync with `productName` in
 /// `tauri.conf.json`).
@@ -42,6 +44,15 @@ pub fn run() {
             ble::ble_read_state,
             ble::ble_start_input_monitor,
             ble::ble_stop_input_monitor,
+            ble::ble_switch_profile,
+            ble::ble_write_config,
+            ble::ble_start_macro_recording,
+            ble::ble_stop_macro_recording,
+            ble::ble_write_macro,
+            ble::ble_list_backups,
+            ble::ble_restore_backup,
+            ble::macro_parse_import,
+            ble::macro_export_format,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Tauri application");

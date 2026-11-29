@@ -37,6 +37,10 @@ export interface ButtonsSubTabProps {
   onUpdateButton: (buttonId: string, role: string) => void;
   onResetButtons: () => void;
   onCycleProfile: () => void;
+  onWrite?: () => void;
+  writing?: boolean;
+  writeDisabled?: boolean;
+  writeDisabledReason?: string;
 }
 
 export function ButtonsSubTab({
@@ -45,6 +49,10 @@ export function ButtonsSubTab({
   onUpdateButton,
   onResetButtons,
   onCycleProfile,
+  onWrite,
+  writing = false,
+  writeDisabled = false,
+  writeDisabledReason,
 }: ButtonsSubTabProps) {
   const [viewMode, setViewMode] = useState<"schematic" | "list">("schematic");
   const [hoveredButton, setHoveredButton] = useState<string | null>(null);
@@ -196,10 +204,23 @@ export function ButtonsSubTab({
           </button>
         </div>
 
-        <Button variant="secondary" size="sm" onClick={onResetButtons}>
-          <ResetIcon />
-          <span>既定に戻す</span>
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="secondary" size="sm" onClick={onResetButtons}>
+            <ResetIcon />
+            <span>既定に戻す</span>
+          </Button>
+          {onWrite && (
+            <Button
+              size="sm"
+              loading={writing}
+              disabled={writeDisabled}
+              disabledReason={writeDisabledReason}
+              onClick={onWrite}
+            >
+              ボタン設定を書き込む
+            </Button>
+          )}
+        </div>
       </div>
 
       {viewMode === "schematic" ? (

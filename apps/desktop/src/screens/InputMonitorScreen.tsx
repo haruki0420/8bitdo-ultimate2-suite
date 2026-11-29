@@ -151,25 +151,38 @@ export function InputMonitorScreen({
 }: InputMonitorScreenProps) {
   const [demoButtons, setDemoButtons] = useState<string[]>([...SAMPLE_BUTTONS]);
   const isLive = connected && !isDemoPreview && liveReport !== null;
+  const isConnectedIdle = connected && !isDemoPreview && liveReport === null;
 
   const leftVec: StickVector = isLive
     ? { x: liveReport.leftX, y: liveReport.leftY }
-    : SAMPLE_LEFT;
+    : isConnectedIdle
+      ? { x: 0, y: 0 }
+      : SAMPLE_LEFT;
   const rightVec: StickVector = isLive
     ? { x: liveReport.rightX, y: liveReport.rightY }
-    : SAMPLE_RIGHT;
-  const leftRaw = isLive ? { x: liveReport.rawLeftX, y: liveReport.rawLeftY } : { x: 180, y: 88 };
-  const rightRaw = isLive ? { x: liveReport.rawRightX, y: liveReport.rawRightY } : { x: 117, y: 140 };
-  const leftTrig = isLive ? liveReport.triggerLNorm : SAMPLE_TRIG_L;
-  const rightTrig = isLive ? liveReport.triggerRNorm : SAMPLE_TRIG_R;
-  const leftTrigRaw = isLive ? liveReport.triggerL : 158;
-  const rightTrigRaw = isLive ? liveReport.triggerR : 31;
-  const pressedButtons = isLive ? liveReport.pressedButtons : demoButtons;
-  const batteryRaw = isLive ? liveReport.battery : 88;
-  const showBattery = transport !== "usb";
+    : isConnectedIdle
+      ? { x: 0, y: 0 }
+      : SAMPLE_RIGHT;
+  const leftRaw = isLive
+    ? { x: liveReport.rawLeftX, y: liveReport.rawLeftY }
+    : isConnectedIdle
+      ? { x: 127, y: 127 }
+      : { x: 180, y: 88 };
+  const rightRaw = isLive
+    ? { x: liveReport.rawRightX, y: liveReport.rawRightY }
+    : isConnectedIdle
+      ? { x: 127, y: 127 }
+      : { x: 117, y: 140 };
+  const leftTrig = isLive ? liveReport.triggerLNorm : isConnectedIdle ? 0 : SAMPLE_TRIG_L;
+  const rightTrig = isLive ? liveReport.triggerRNorm : isConnectedIdle ? 0 : SAMPLE_TRIG_R;
+  const leftTrigRaw = isLive ? liveReport.triggerL : isConnectedIdle ? 0 : 158;
+  const rightTrigRaw = isLive ? liveReport.triggerR : isConnectedIdle ? 0 : 31;
+  const pressedButtons = isLive ? liveReport.pressedButtons : isConnectedIdle ? [] : demoButtons;
+  const batteryRaw = isLive ? liveReport.battery : isConnectedIdle ? null : 88;
+  const showBattery = transport !== "usb" && batteryRaw !== null;
 
   const toggleDemoButton = (name: string) => {
-    if (isLive) return;
+    if (isLive || isConnectedIdle) return;
     setDemoButtons((prev) =>
       prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name],
     );
@@ -212,13 +225,17 @@ export function InputMonitorScreen({
         </Banner>
       )}
 
-      {!isLive && (
+      {isConnectedIdle && (
+        <Banner tone="info" title="入力モニター待機中">
+          「モニターを開始」を押すと、実機の 20 ms 入力ストリームを表示します。
+        </Banner>
+      )}
+
+      {!isLive && !isConnectedIdle && (
         <Banner tone="warning" title="見本の値です">
           {isDemoPreview
             ? "デモプレビュー用の見本データです。背面ボタンチップを押すと表示を切り替えられます。"
-            : connected
-              ? "「モニターを開始」を押すと、実機の 20 ms 入力ストリームを表示します。"
-              : "未接続のため見本データを表示しています。接続後に実機の入力へ切り替わります。"}
+            : "未接続のため見本データを表示しています。接続後に実機の入力へ切り替わります。"}
         </Banner>
       )}
 
@@ -239,7 +256,7 @@ export function InputMonitorScreen({
         >
           <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
             <span className="font-mono text-micro tracking-meta text-stage-muted">
-              {isLive ? "実機受信中 (20 ms)" : "見本の値"}
+              {isLive ? "実機受信中 (20 ms)" : isConnectedIdle ? "実機待機中（ニュートラル）" : "見本の値"}
             </span>
             <div className="flex items-center gap-3 font-mono text-micro text-stage-muted">
               {showBattery && <span>バッテリー生値 {batteryRaw}</span>}
@@ -254,7 +271,7 @@ export function InputMonitorScreen({
                 activeProfileIndex={activeSlotIndex}
                 pressedButtons={pressedButtons}
               />
-              {!isLive && (
+              {!isLive && !isConnectedIdle && (
                 <div className="mt-3 flex flex-wrap justify-center gap-1.5">
                   {["A", "B", "X", "Y", "L1", "R1", "P1", "P2", "P3", "P4"].map((btn) => {
                     const active = pressedButtons.includes(btn);

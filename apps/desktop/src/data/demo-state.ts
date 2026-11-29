@@ -33,6 +33,7 @@ export function createDemoProfiles(): UiProfile[] {
     {
       id: 1,
       slotFlag: "0x20200911",
+      specialBits: 0x0000_8000,
       name: "アクション",
       buttons: p1Buttons,
       sticks: {
@@ -113,6 +114,7 @@ export function createDemoProfiles(): UiProfile[] {
     {
       id: 2,
       slotFlag: "0x20200911",
+      specialBits: 0,
       name: "FPS / エイム",
       buttons: p2Buttons,
       sticks: {
@@ -189,6 +191,7 @@ export function createDemoProfiles(): UiProfile[] {
     {
       id: 3,
       slotFlag: "0xFFFFFFFF",
+      specialBits: 0x0000_8000,
       name: "タイトルなし",
       buttons: p3Buttons,
       sticks: {

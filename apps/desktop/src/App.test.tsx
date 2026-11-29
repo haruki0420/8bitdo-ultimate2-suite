@@ -210,4 +210,369 @@ describe("App", () => {
     );
     expect(screen.getByText("デモプレビュー")).toBeInTheDocument();
   });
+
+  it("curSlot=1 (0-origin) で P2 が読み込み中になり、設定切替・設定書込・マクロ記録書込・バックアップ復元と切断エラー復旧が動く", async () => {
+    const eventHandlers = new Map<string, (event: { payload: unknown }) => void>();
+    listenMock.mockImplementation(
+      async (eventName: string, handler: (event: { payload: unknown }) => void) => {
+        eventHandlers.set(eventName, handler);
+        return () => {
+          eventHandlers.delete(eventName);
+        };
+      },
+    );
+
+    const makeSlot = (slotIndex: number, name: string) => ({
+      slotIndex,
+      slotNumber: slotIndex + 1,
+      slotFlag: 0x20200911,
+      slotFlagHex: "0x20200911",
+      name,
+      mapKeyFlag: 1,
+      buttonMappings: [],
+      sticks: {
+        flag: 1,
+        leftStart: 10,
+        leftEnd: 100,
+        rightStart: 10,
+        rightEnd: 100,
+        invertLx: false,
+        invertLy: false,
+        invertRx: false,
+        invertRy: false,
+        swapSticks: false,
+        swapDpadStick: false,
+        zeroDeadzone: false,
+      },
+      triggers: {
+        flag: 1,
+        leftStart: 0,
+        leftEnd: 255,
+        rightStart: 0,
+        rightEnd: 255,
+        swapLr: false,
+      },
+      specialFlag: 1,
+      specialBits: 0,
+      rumble: {
+        flag: 1,
+        enabled: true,
+        left: 3,
+        right: 3,
+        level: 3,
+        leftLevel: 3,
+        rightLevel: 3,
+      },
+      led: {
+        category: "single",
+        dynamic: {
+          flag: 1,
+          colorHex: "#FF8000",
+          bgColorHex: "#000000",
+        },
+        hotwheel: {
+          flag: 1,
+          colorHex: "#FF8000",
+          bgColorHex: "#000000",
+          speed: 2,
+        },
+        single: {
+          flag: 1,
+          colorsHex: ["#FF8000", "#000000", "#000000"],
+        },
+      },
+      macroSlotFlag: 1,
+      macroTotalCnt: 1,
+      macros: [
+        {
+          index: 0,
+          number: 1,
+          name: `M1-${name}`,
+          gamepadMode: 0,
+          specialFlag: 1,
+          maxSteps: 10,
+          offset: 0,
+          triggerBits: 0,
+          triggerName: "None",
+          cyclesNum: 1,
+          intervalMs: 10,
+          steps: [
+            {
+              msTimes: 50,
+              keysBits: 0x0001,
+              keyNames: ["A"],
+              leftX: 127,
+              leftY: 127,
+              rightX: 127,
+              rightY: 127,
+              ltValue: 0,
+              rtValue: 0,
+            },
+          ],
+        },
+        {
+          index: 1,
+          number: 2,
+          name: "",
+          gamepadMode: 0,
+          specialFlag: 1,
+          maxSteps: 0,
+          offset: 0,
+          triggerBits: 0,
+          triggerName: "None",
+          cyclesNum: 1,
+          intervalMs: 0,
+          steps: [],
+        },
+        {
+          index: 2,
+          number: 3,
+          name: "",
+          gamepadMode: 0,
+          specialFlag: 1,
+          maxSteps: 0,
+          offset: 0,
+          triggerBits: 0,
+          triggerName: "None",
+          cyclesNum: 1,
+          intervalMs: 0,
+          steps: [],
+        },
+        {
+          index: 3,
+          number: 4,
+          name: "",
+          gamepadMode: 0,
+          specialFlag: 1,
+          maxSteps: 0,
+          offset: 0,
+          triggerBits: 0,
+          triggerName: "None",
+          cyclesNum: 1,
+          intervalMs: 0,
+          steps: [],
+        },
+      ],
+    });
+
+    const baseState = (curSlot: number | null) => ({
+      version: {
+        rawBytes: [0xc9, 0, 0, 0],
+        rawHex: "C9000000",
+        text: "",
+        valueU32: 201,
+        formatted: "v2.01 (0xC9)",
+      },
+      config: {
+        rawBytes: [],
+        storedCrc: 0x1234,
+        computedCrc: 0x1234,
+        crcValid: true,
+        gamepadModeRaw: 0,
+        gamepadModeLabel: "Switch (0)",
+        curSlotRaw: curSlot ?? 4,
+        curSlot,
+        slotFlags: [0x20200911, 0x20200911, 0x20200911],
+        slotFlagsHex: ["0x20200911", "0x20200911", "0x20200911"],
+      },
+      slots: [makeSlot(0, "Alpha"), makeSlot(1, "Beta"), makeSlot(2, "Gamma")],
+      logs: [{ time: "12:00:00", level: "info", message: "実機読込完了" }],
+    });
+
+    let currentState = baseState(1);
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "app_info":
+          return { name: "Padbench", version: "0.1.0", tauriVersion: "2.0.0" };
+        case "ble_scan":
+          return [{ name: "80ND", address: "AA:BB:CC:DD:EE:01", rssi: -52, isApp: true }];
+        case "ble_connect":
+          return {
+            name: "80ND",
+            address: "AA:BB:CC:DD:EE:01",
+            mtu: 200,
+          };
+        case "ble_read_state":
+          return currentState;
+        case "ble_list_backups":
+          return [
+            {
+              backupId: "20261129-120000_001",
+              createdAt: "2026-11-29 12:00:00",
+              sizeBytes: 2768,
+              macroCount: 1,
+              summary: "P1 Alpha / P2 Beta / P3 Gamma",
+            },
+          ];
+        case "ble_switch_profile": {
+          const slot = Number((args as { slot: number }).slot);
+          currentState = baseState(slot);
+          return currentState;
+        }
+        case "ble_write_config":
+          return currentState;
+        case "ble_start_macro_recording":
+          return null;
+        case "ble_stop_macro_recording":
+          return {
+            steps: [
+              {
+                msTimes: 40,
+                keysBits: 0x0002,
+                keyNames: ["B"],
+                leftX: 127,
+                leftY: 127,
+                rightX: 127,
+                rightY: 127,
+                ltValue: 0,
+                rtValue: 0,
+              },
+            ],
+            totalMs: 40,
+            quantized: false,
+          };
+        case "ble_write_macro":
+          return currentState;
+        case "ble_restore_backup":
+          return currentState;
+        case "ble_disconnect":
+          throw new Error("disconnect timeout");
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByTestId("app-version");
+
+    fireEvent.click(screen.getByRole("button", { name: "スキャン" }));
+    await screen.findByText("AA:BB:CC:DD:EE:01");
+
+    fireEvent.click(screen.getByRole("button", { name: "接続する" }));
+    await screen.findByText("v2.01 (0xC9)");
+    expect(screen.getByTestId("status-pill")).toHaveTextContent("接続中");
+
+    // Verify 0-origin curSlot=1 selects P2 in settings without off-by-one shift
+    openView("設定");
+    const p2Button = await screen.findByRole("button", { name: /P2 — Beta/ });
+    expect(within(p2Button).getByText("読み込み中")).toBeInTheDocument();
+    const p1Button = screen.getByRole("button", { name: /P1 — Alpha/ });
+    expect(within(p1Button).queryByText("読み込み中")).toBeNull();
+
+    // Switch profile without confirmation modal
+    fireEvent.click(screen.getByRole("button", { name: "P1 へ切り替え" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("ble_switch_profile", { slot: 0 });
+    });
+    expect(await within(p1Button).findByText("読み込み中")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Write config without confirmation modal
+    fireEvent.click(screen.getByRole("button", { name: "プロファイルを書き込む" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "ble_write_config",
+        expect.objectContaining({
+          req: expect.objectContaining({ slot: 0 }),
+        }),
+      );
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Macro recording + write lock + stop + write macro without modal
+    openView("マクロ");
+    fireEvent.click(screen.getByRole("button", { name: "記録を開始" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("ble_start_macro_recording");
+    });
+    expect(screen.getByRole("button", { name: "コントローラへ書き込む" })).toBeDisabled();
+
+    const recordingListener = eventHandlers.get("padbench://recording-status");
+    expect(recordingListener).toBeDefined();
+    recordingListener?.({ payload: { recording: true, steps: 3, totalMs: 60 } });
+    expect(await screen.findByText(/3 ステップ \/ 60 ms/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "記録を停止" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("ble_stop_macro_recording");
+    });
+
+    const writeMacroBtn = screen.getByRole("button", { name: "コントローラへ書き込む" });
+    expect(writeMacroBtn).toBeEnabled();
+    fireEvent.click(writeMacroBtn);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "ble_write_macro",
+        expect.objectContaining({
+          req: expect.objectContaining({ slot: 0, index: 0 }),
+        }),
+      );
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Backup restore requires confirmation dialog
+    openView("デバイス");
+    fireEvent.click(await screen.findByRole("button", { name: "復元する" }));
+    const restoreDialog = screen.getByRole("dialog", { name: "バックアップから復元" });
+    fireEvent.click(within(restoreDialog).getByRole("button", { name: "復元を実行" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("ble_restore_backup", {
+        backupId: "20261129-120000_001",
+      });
+    });
+
+    // Disconnect failure still clears UI connection state via finally
+    fireEvent.click(screen.getByRole("button", { name: "切断する" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("status-pill")).toHaveTextContent("未接続");
+    });
+  });
+
+  it("接続済みで ble_read_state が失敗したときデモ値を混入しない", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "app_info") {
+        return { name: "Padbench", version: "0.1.0", tauriVersion: "2.0.0" };
+      }
+      if (cmd === "ble_scan") {
+        return [{ name: "80ND", address: "AA:BB:CC:DD:EE:01", rssi: -50, isApp: true }];
+      }
+      if (cmd === "ble_connect") {
+        return {
+          name: "80ND",
+          address: "AA:BB:CC:DD:EE:01",
+          mtu: 200,
+        };
+      }
+      if (cmd === "ble_read_state") {
+        throw new Error("timeout");
+      }
+      if (cmd === "ble_list_backups") {
+        return [];
+      }
+      return null;
+    });
+
+    render(<App />);
+    await screen.findByTestId("app-version");
+
+    fireEvent.click(screen.getByRole("button", { name: "スキャン" }));
+    await screen.findByText("AA:BB:CC:DD:EE:01");
+    fireEvent.click(screen.getByRole("button", { name: "接続する" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("status-pill")).toHaveTextContent("接続中");
+    });
+
+    expect(screen.queryByText("v2.00 (0xC8)")).toBeNull();
+
+    openView("現在値");
+    expect(screen.getByText("コントローラの設定データをまだ読み込めていません。")).toBeInTheDocument();
+
+    openView("設定");
+    expect(screen.getByText("コントローラの設定データをまだ読み込めていません。")).toBeInTheDocument();
+
+    openView("マクロ");
+    expect(screen.getByText("コントローラの設定データをまだ読み込めていません。")).toBeInTheDocument();
+  });
 });

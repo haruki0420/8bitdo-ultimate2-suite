@@ -1,5 +1,6 @@
 import { BrandRing, StatusPill } from "../components";
 import { TRANSPORT_META } from "../data/controller";
+import { VOCAB } from "../design/tokens";
 import type { AppInfo } from "../lib/app-info";
 import type { TransportKind } from "../lib/connection";
 
@@ -22,7 +23,7 @@ export function TopBar({ appInfo, connected, transport, isDemoPreview }: TopBarP
         <BrandRing className="self-center text-primary" />
         <span className="text-lead font-medium whitespace-nowrap text-on-surface">Padbench</span>
         <span className="font-mono text-micro tracking-meta whitespace-nowrap text-on-surface-variant">
-          開発版（読み取り専用）
+          {VOCAB.writeCapable}
         </span>
         {isDemoPreview && (
           <span className="rounded-xs bg-warning-container px-2 py-0.5 font-mono text-micro font-semibold text-on-warning-container">

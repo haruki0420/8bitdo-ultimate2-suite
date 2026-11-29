@@ -1,17 +1,19 @@
-//! Serializable DTOs, 2768-byte config summaries, and input normalization for
-//! the read-only P2 Tauri backend.
+//! Serializable DTOs, 2768-byte config summaries, write plan builders,
+//! macro import/export codecs, and input normalization for the Tauri backend.
 
 use std::fmt::Write as _;
 
+use eightbitdo_core::config_ops::{ConfigEdit, ConfigWritePlan};
 use eightbitdo_core::{BleDevice, ConfigSnapshot, VersionInfo};
 use eightbitdo_protocol::config_bt2::{
-    Argb, Bt2Config, GamepadMode, MacroIndex, RumbleRecord, Slot, SpecialFeature, BUTTON_COUNT,
-    MACROS_PER_SLOT,
+    Argb, Bt2Config, DynamicTheme, GamepadMode, HotWheelTheme, JoyRecord, MacroIndex, RumbleRecord,
+    Slot, SpecialFeature, SpecialRecord, TriggerRecord, BUTTON_COUNT, MACROS_PER_SLOT,
+    SINGLE_LED_COUNT,
 };
 use eightbitdo_protocol::input_report::InputReport;
 use eightbitdo_protocol::keymap::{ButtonIndex, KeyMap};
-use eightbitdo_protocol::macro_data::MacroStep;
-use serde::Serialize;
+use eightbitdo_protocol::macro_data::{MacroFile, MacroStep, MAX_MACRO_STEPS};
+use serde::{Deserialize, Serialize};
 
 /// Stick Y axis sign confirmed on hardware (`docs/PROTOCOL_SPEC.md` §7.2):
 /// raw `0` = up, `127`/`128` = center, `255` = down.
@@ -20,6 +22,12 @@ pub const Y_SIGN: f32 = -1.0;
 
 /// Event channel name emitted by `ble_start_input_monitor`.
 pub const INPUT_REPORT_EVENT: &str = "padbench://input-report";
+
+/// Event channel name emitted while a macro recording is active or finished.
+pub const RECORDING_STATUS_EVENT: &str = "padbench://recording-status";
+
+/// Event channel name emitted when the background BLE polling loop disconnects unexpectedly.
+pub const BLE_DISCONNECTED_EVENT: &str = "padbench://ble-disconnected";
 
 const STICK_CENTER_RAW: f32 = 127.0;
 const STICK_RANGE_RAW: f32 = 127.0;
@@ -298,7 +306,7 @@ impl LatestReportGate {
             self.pending = Some(report);
             self.dropped = self.dropped.saturating_add(prior_dropped);
         } else {
-            self.dropped = self.dropped.saturating_add(prior_dropped + 1);
+            self.dropped = self.dropped.saturating_add(prior_dropped.saturating_add(1));
         }
     }
 }
@@ -700,6 +708,662 @@ fn hex_upper(bytes: &[u8]) -> String {
     out
 }
 
+/// Recording status payload emitted on `padbench://recording-status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingStatusEvent {
+    pub recording: bool,
+    pub steps: usize,
+    pub total_ms: u32,
+}
+
+/// Disconnect notification emitted on `padbench://ble-disconnected`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BleDisconnectedEvent {
+    pub reason: String,
+}
+
+/// Finalized macro recording returned by `ble_stop_macro_recording`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedMacroDto {
+    pub steps: Vec<MacroStepDto>,
+    pub total_ms: u32,
+    pub quantized: bool,
+}
+
+/// Automatic backup entry returned by `ble_list_backups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupEntryDto {
+    pub backup_id: String,
+    pub created_at: String,
+    pub size_bytes: u64,
+    pub macro_count: usize,
+    pub summary: String,
+}
+
+/// One physical button mapping edit inside `ConfigWriteRequestDto`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ButtonMappingEditDto {
+    pub index: u8,
+    pub target_bits: u32,
+}
+
+/// Stick dead-zone edit inside `ConfigWriteRequestDto`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickEditDto {
+    pub left_start: u8,
+    pub left_end: u8,
+    pub right_start: u8,
+    pub right_end: u8,
+}
+
+/// Trigger range edit inside `ConfigWriteRequestDto`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerEditDto {
+    pub left_start: u8,
+    pub left_end: u8,
+    pub right_start: u8,
+    pub right_end: u8,
+}
+
+/// Rumble level edit inside `ConfigWriteRequestDto`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RumbleEditDto {
+    pub enabled: bool,
+    pub left_level: u8,
+    pub right_level: u8,
+}
+
+/// LED theme edit inside `ConfigWriteRequestDto`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedEditDto {
+    pub category: String,
+    pub default_preset: String,
+    pub color_hex: String,
+    pub bg_color_hex: String,
+    pub speed: u8,
+    pub colors_hex: Vec<String>,
+}
+
+/// Typed 2768-byte configuration write request from the frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigWriteRequestDto {
+    pub slot: u8,
+    pub profile_name: Option<String>,
+    pub gamepad_mode: Option<u16>,
+    pub button_mappings: Option<Vec<ButtonMappingEditDto>>,
+    pub sticks: Option<StickEditDto>,
+    pub triggers: Option<TriggerEditDto>,
+    pub special_bits: Option<u32>,
+    pub rumble: Option<RumbleEditDto>,
+    pub led: Option<LedEditDto>,
+}
+
+/// One editable macro step submitted from the frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroStepInputDto {
+    pub ms_times: u16,
+    #[serde(default)]
+    pub keys_bits: Option<u16>,
+    #[serde(default)]
+    pub key_names: Option<Vec<String>>,
+    pub left_x: u8,
+    pub left_y: u8,
+    pub right_x: u8,
+    pub right_y: u8,
+    pub lt_value: u8,
+    pub rt_value: u8,
+}
+
+/// Macro write request accepted by `ble_write_macro`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroWriteRequestDto {
+    pub slot: u8,
+    pub index: u8,
+    pub name: String,
+    pub trigger_bits: u32,
+    pub cycles_num: u32,
+    pub interval_ms: u32,
+    pub steps: Vec<MacroStepInputDto>,
+}
+
+/// Parsed macro payload returned by `macro_parse_import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroImportDto {
+    pub name: String,
+    pub trigger_bits: u32,
+    pub trigger_name: String,
+    pub cycles_num: u32,
+    pub interval_ms: u32,
+    pub steps: Vec<MacroStepDto>,
+}
+
+/// Macro export payload accepted by `macro_export_format`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroExportRequestDto {
+    pub format: String,
+    pub name: String,
+    pub trigger_bits: u32,
+    pub cycles_num: u32,
+    pub interval_ms: u32,
+    pub steps: Vec<MacroStepInputDto>,
+}
+
+/// Convert protocol [`MacroStep`] slice into frontend [`MacroStepDto`] list.
+#[must_use]
+pub fn macro_steps_to_dtos(steps: &[MacroStep]) -> Vec<MacroStepDto> {
+    steps
+        .iter()
+        .map(|step| MacroStepDto {
+            ms_times: step.ms_times,
+            keys_bits: step.keys,
+            key_names: decode_pressed_key_names(step.key_map()),
+            left_x: step.left_x,
+            left_y: step.left_y,
+            right_x: step.right_x,
+            right_y: step.right_y,
+            lt_value: step.lt_value,
+            rt_value: step.rt_value,
+        })
+        .collect()
+}
+
+/// Validate a UTF-16BE profile or macro name (max 16 UTF-16 units, no NUL).
+pub fn validate_utf16_name(name: &str, label: &str) -> Result<(), String> {
+    if name.encode_utf16().any(|unit| unit == 0) {
+        return Err(format!("{label}に NUL 文字を含めることはできません。"));
+    }
+    let units = name.encode_utf16().count();
+    if units > 16 {
+        return Err(format!(
+            "{label}は UTF-16 で 16 文字以内にしてください（現在 {units} 単位）。"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate and convert [`ConfigWriteRequestDto`] into a core [`ConfigWritePlan`].
+pub fn build_config_write_plan(
+    snapshot: &ConfigSnapshot,
+    req: &ConfigWriteRequestDto,
+) -> Result<(Slot, ConfigWritePlan), String> {
+    let slot = Slot::try_from(req.slot)
+        .map_err(|_| format!("スロット番号 {} が範囲外です (0..=2)。", req.slot))?;
+    let mut plan = ConfigWritePlan::new();
+
+    if let Some(name) = &req.profile_name {
+        validate_utf16_name(name, "プロファイル名")?;
+        plan.push(ConfigEdit::ProfileName {
+            slot,
+            name: name.clone(),
+        });
+    }
+
+    if let Some(raw_mode) = req.gamepad_mode {
+        let mode = GamepadMode::try_from(raw_mode)
+            .map_err(|_| format!("未対応のコントローラモードです: {raw_mode}"))?;
+        plan.push(ConfigEdit::GamepadMode(mode));
+    }
+
+    if let Some(mappings) = &req.button_mappings {
+        for edit in mappings {
+            let button = ButtonIndex::from_index(usize::from(edit.index))
+                .ok_or_else(|| format!("ボタンインデックス {} が範囲外です (0..=21)。", edit.index))?;
+            let target = KeyMap::from_bits(edit.target_bits);
+            if !target.is_single_documented() {
+                return Err(format!(
+                    "ボタン {} の割り当て先 0x{:08X} はドキュメント化された単一 KeyMap ではありません。",
+                    button.label(),
+                    edit.target_bits
+                ));
+            }
+            if snapshot.config.map_key_entry(slot, button) != target {
+                plan.push(ConfigEdit::ButtonRemap {
+                    slot,
+                    button,
+                    to: target,
+                });
+            }
+        }
+    }
+
+    if let Some(sticks) = &req.sticks {
+        if sticks.left_start > 127 || sticks.right_start > 127 {
+            return Err("スティック中心デッドゾーンは 0..=127 の範囲で指定してください。".to_string());
+        }
+        if sticks.left_end > 128 || sticks.right_end > 128 {
+            return Err("スティック外側有効範囲は 0..=128 の範囲で指定してください。".to_string());
+        }
+        let existing = snapshot.config.joy(slot);
+        let flag = if existing.flag == 0 { 1 } else { existing.flag };
+        plan.push(ConfigEdit::Joy {
+            slot,
+            record: JoyRecord {
+                flag,
+                left_start_value: sticks.left_start,
+                left_end_value: sticks.left_end,
+                right_start_value: sticks.right_start,
+                right_end_value: sticks.right_end,
+            },
+        });
+    }
+
+    if let Some(triggers) = &req.triggers {
+        let existing = snapshot.config.trigger(slot);
+        let flag = if existing.flag == 0 { 1 } else { existing.flag };
+        plan.push(ConfigEdit::Trigger {
+            slot,
+            record: TriggerRecord {
+                flag,
+                left_start_value: triggers.left_start,
+                left_end_value: triggers.left_end,
+                right_start_value: triggers.right_start,
+                right_end_value: triggers.right_end,
+            },
+        });
+    }
+
+    if let Some(rumble) = &req.rumble {
+        let left = *RumbleRecord::LEVELS
+            .get(usize::from(rumble.left_level))
+            .ok_or_else(|| format!("左モーター振動レベル {} が範囲外です (0..=5)。", rumble.left_level))?;
+        let right = *RumbleRecord::LEVELS
+            .get(usize::from(rumble.right_level))
+            .ok_or_else(|| format!("右モーター振動レベル {} が範囲外です (0..=5)。", rumble.right_level))?;
+        plan.push(ConfigEdit::Rumble {
+            slot,
+            record: RumbleRecord {
+                flag: u32::from(rumble.enabled),
+                left,
+                right,
+            },
+        });
+    }
+
+    if let Some(bits) = req.special_bits {
+        let existing = snapshot.config.special(slot);
+        let flag = if existing.flag == 0 { 1 } else { existing.flag };
+        plan.push(ConfigEdit::Special {
+            slot,
+            record: SpecialRecord {
+                flag,
+                features: SpecialFeature(bits),
+            },
+        });
+    }
+
+    if let Some(led) = &req.led {
+        let mut dyn_theme = snapshot.config.dynamic_theme(slot);
+        let mut hw_theme = snapshot.config.hotwheel_theme(slot);
+        let mut single_theme = snapshot.config.single_theme(slot);
+
+        match led.category.as_str() {
+            "custom" => {
+                if led.colors_hex.len() != SINGLE_LED_COUNT {
+                    return Err(format!(
+                        "カスタム LED は {SINGLE_LED_COUNT} 色必要です（現在 {} 色）。",
+                        led.colors_hex.len()
+                    ));
+                }
+                let mut colors = [Argb(0); SINGLE_LED_COUNT];
+                for (i, hex) in led.colors_hex.iter().enumerate() {
+                    colors[i] = parse_rgb_hex(hex)?;
+                }
+                dyn_theme.flag = 0;
+                hw_theme.flag = 0;
+                single_theme.flag = 1;
+                single_theme.colors = colors;
+            }
+            "default" => {
+                let color = parse_rgb_hex(&led.color_hex)?;
+                let bg_color = parse_rgb_hex(&led.bg_color_hex)?;
+                if led.speed > 15 {
+                    return Err(format!("LED エフェクト速度は 0..=15 です（{}）。", led.speed));
+                }
+                single_theme.flag = 0;
+                match led.default_preset.as_str() {
+                    "close" => {
+                        dyn_theme.flag = 0;
+                        hw_theme.flag = 0;
+                    }
+                    "light_tracing" => {
+                        dyn_theme = DynamicTheme {
+                            flag: 1,
+                            color,
+                            bg_color,
+                        };
+                        hw_theme.flag = 0;
+                    }
+                    "fire_ring" => {
+                        dyn_theme.flag = 0;
+                        hw_theme = HotWheelTheme {
+                            flag: 1,
+                            color,
+                            bg_color,
+                            speed: led.speed,
+                        };
+                    }
+                    other => {
+                        return Err(format!("未対応の LED プリセットです: {other}"));
+                    }
+                }
+            }
+            other => {
+                return Err(format!("未対応の LED カテゴリです: {other}"));
+            }
+        }
+
+        plan.push(ConfigEdit::DynamicTheme {
+            slot,
+            theme: dyn_theme,
+        });
+        plan.push(ConfigEdit::HotWheelTheme {
+            slot,
+            theme: hw_theme,
+        });
+        plan.push(ConfigEdit::SingleTheme {
+            slot,
+            theme: single_theme,
+        });
+    }
+
+    Ok((slot, plan))
+}
+
+fn parse_rgb_hex(raw: &str) -> Result<Argb, String> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("RGB カラーは #RRGGBB 形式で指定してください: {raw}"));
+    }
+    let rgb = u32::from_str_radix(hex, 16)
+        .map_err(|_| format!("RGB カラーの解釈に失敗しました: {raw}"))?;
+    Ok(Argb(0xFF00_0000 | rgb))
+}
+
+/// Validate and convert frontend [`MacroStepInputDto`] list into protocol [`MacroStep`]s.
+pub fn parse_macro_steps_input(inputs: &[MacroStepInputDto]) -> Result<Vec<MacroStep>, String> {
+    if inputs.is_empty() {
+        return Err("マクロには 1 つ以上のステップが必要です。".to_string());
+    }
+    if inputs.len() > MAX_MACRO_STEPS {
+        return Err(format!(
+            "マクロのステップ数が上限（{MAX_MACRO_STEPS}）を超えています（現在 {}）。",
+            inputs.len()
+        ));
+    }
+
+    let mut out = Vec::with_capacity(inputs.len());
+    for (idx, item) in inputs.iter().enumerate() {
+        if item.ms_times == 0 {
+            return Err(format!(
+                "ステップ {} の時間は 1 ms 以上を指定してください。",
+                idx + 1
+            ));
+        }
+        let keys = if let Some(names) = &item.key_names {
+            parse_macro_step_key_names(names)?
+        } else {
+            item.keys_bits.unwrap_or(0)
+        };
+        out.push(MacroStep {
+            ms_times: item.ms_times,
+            keys,
+            rt_value: item.rt_value,
+            lt_value: item.lt_value,
+            left_x: item.left_x,
+            left_y: item.left_y,
+            right_x: item.right_x,
+            right_y: item.right_y,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_macro_step_key_names(names: &[String]) -> Result<u16, String> {
+    let mut mask: u16 = 0;
+    for raw in names {
+        let key = match raw.trim().to_ascii_uppercase().as_str() {
+            "A" => KeyMap::A,
+            "B" => KeyMap::B,
+            "X" => KeyMap::X,
+            "Y" => KeyMap::Y,
+            "L1" | "LB" => KeyMap::L1,
+            "R1" | "RB" => KeyMap::R1,
+            "L2" | "LT" => KeyMap::L2,
+            "R2" | "RT" => KeyMap::R2,
+            "UP" => KeyMap::UP,
+            "DOWN" => KeyMap::DOWN,
+            "LEFT" => KeyMap::LEFT,
+            "RIGHT" => KeyMap::RIGHT,
+            "START" | "PLUS" => KeyMap::START,
+            "SELECT" | "MINUS" => KeyMap::SELECT,
+            "L3" | "LS" => KeyMap::L3,
+            "R3" | "RS" => KeyMap::R3,
+            other => {
+                return Err(format!("マクロステップに未対応のボタン名があります: {other}"));
+            }
+        };
+        mask |= (key.bits() & 0xFFFF) as u16;
+    }
+    Ok(mask)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UiMacroJsonStep {
+    ms: u16,
+    keys: Vec<String>,
+    #[serde(default = "default_axis_neutral")]
+    lx: u8,
+    #[serde(default = "default_axis_neutral")]
+    ly: u8,
+    #[serde(default = "default_axis_neutral")]
+    rx: u8,
+    #[serde(default = "default_axis_neutral")]
+    ry: u8,
+    #[serde(default)]
+    lt: u8,
+    #[serde(default)]
+    rt: u8,
+}
+
+const fn default_axis_neutral() -> u8 {
+    127
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UiMacroJson {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    cycles: Option<u32>,
+    #[serde(default)]
+    interval_ms: Option<u32>,
+    #[serde(default)]
+    trigger_bits: Option<u32>,
+    steps: Vec<UiMacroJsonStep>,
+}
+
+/// Parse a macro from JSON (`MacroFile` or UI JSON), TOML (`MacroFile`), or `PADBENCH-M1:` share code.
+pub fn parse_macro_import(raw_text: &str) -> Result<MacroImportDto, String> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Err("インポートするテキストが空です。".to_string());
+    }
+
+    let text = if let Some(b64) = trimmed.strip_prefix("PADBENCH-M1:") {
+        let bytes = decode_base64(b64.trim())?;
+        String::from_utf8(bytes)
+            .map_err(|_| "共有コード内の文字列が有効な UTF-8 ではありません。".to_string())?
+    } else {
+        trimmed.to_string()
+    };
+
+    if let Ok(file) = serde_json::from_str::<MacroFile>(&text) {
+        return macro_file_to_import_dto(file);
+    }
+
+    if let Ok(ui_json) = serde_json::from_str::<UiMacroJson>(&text) {
+        let inputs: Vec<MacroStepInputDto> = ui_json
+            .steps
+            .into_iter()
+            .map(|s| MacroStepInputDto {
+                ms_times: s.ms,
+                keys_bits: None,
+                key_names: Some(s.keys),
+                left_x: s.lx,
+                left_y: s.ly,
+                right_x: s.rx,
+                right_y: s.ry,
+                lt_value: s.lt,
+                rt_value: s.rt,
+            })
+            .collect();
+        let steps = parse_macro_steps_input(&inputs)?;
+        let trigger = KeyMap::from_bits(ui_json.trigger_bits.unwrap_or(0));
+        return Ok(MacroImportDto {
+            name: ui_json
+                .name
+                .unwrap_or_else(|| "取り込んだマクロ".to_string())
+                .chars()
+                .take(16)
+                .collect(),
+            trigger_bits: trigger.bits(),
+            trigger_name: format_key_map(trigger),
+            cycles_num: ui_json.cycles.unwrap_or(1),
+            interval_ms: ui_json.interval_ms.unwrap_or(0),
+            steps: macro_steps_to_dtos(&steps),
+        });
+    }
+
+    match toml::from_str::<MacroFile>(&text) {
+        Ok(file) => macro_file_to_import_dto(file),
+        Err(toml_err) => Err(format!(
+            "JSON / TOML / 共有コードのいずれも解釈できませんでした: {toml_err}"
+        )),
+    }
+}
+
+fn macro_file_to_import_dto(file: MacroFile) -> Result<MacroImportDto, String> {
+    if file.steps.is_empty() {
+        return Err("マクロのステップ配列が空です。".to_string());
+    }
+    if file.steps.len() > MAX_MACRO_STEPS {
+        return Err(format!(
+            "マクロのステップ数が上限（{MAX_MACRO_STEPS}）を超えています（現在 {}）。",
+            file.steps.len()
+        ));
+    }
+    for (idx, step) in file.steps.iter().enumerate() {
+        if step.ms_times == 0 {
+            return Err(format!(
+                "ステップ {} の時間 (ms_times) は 1 以上が必要です。",
+                idx + 1
+            ));
+        }
+    }
+    let name = file
+        .name
+        .unwrap_or_else(|| "取り込んだマクロ".to_string())
+        .chars()
+        .take(16)
+        .collect::<String>();
+    validate_utf16_name(&name, "マクロ名")?;
+
+    Ok(MacroImportDto {
+        name,
+        trigger_bits: file.key_map.bits(),
+        trigger_name: format_key_map(file.key_map),
+        cycles_num: file.cycles_num.unwrap_or(1),
+        interval_ms: file.interval_ms.unwrap_or(0),
+        steps: macro_steps_to_dtos(&file.steps),
+    })
+}
+
+/// Export a macro as CLI-compatible [`MacroFile`] JSON or TOML.
+pub fn export_macro_format(req: &MacroExportRequestDto) -> Result<String, String> {
+    validate_utf16_name(&req.name, "マクロ名")?;
+    let steps = parse_macro_steps_input(&req.steps)?;
+    let file = MacroFile {
+        name: if req.name.trim().is_empty() {
+            None
+        } else {
+            Some(req.name.clone())
+        },
+        gamepad_mode: 0,
+        key_map: KeyMap::from_bits(req.trigger_bits),
+        cycles_num: Some(req.cycles_num),
+        interval_ms: Some(req.interval_ms),
+        steps,
+    };
+
+    match req.format.trim().to_ascii_lowercase().as_str() {
+        "json" => serde_json::to_string_pretty(&file)
+            .map_err(|err| format!("JSON シリアライズに失敗しました: {err}")),
+        "toml" => toml::to_string_pretty(&file)
+            .map_err(|err| format!("TOML シリアライズに失敗しました: {err}")),
+        other => Err(format!("未対応のエクスポート形式です: {other} (json / toml)")),
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err("共有コードの Base64 長さが不正です。".to_string());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                if i < 2 {
+                    return Err("共有コードの Base64 パディングが不正です。".to_string());
+                }
+                pad += 1;
+                vals[i] = 0;
+            } else {
+                if pad > 0 {
+                    return Err("共有コードの Base64 パディング位置が不正です。".to_string());
+                }
+                vals[i] = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return Err("共有コードに不正な Base64 文字が含まれています。".to_string()),
+                };
+            }
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad < 1 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,5 +1564,159 @@ mod tests {
         assert!(dto.slots[0].triggers.swap_lr);
         assert_eq!(dto.slots[0].rumble.level, Some(4));
         assert_eq!(dto.slots[0].led.dynamic.color_hex, "#0EA5E9");
+    }
+
+    #[test]
+    fn config_write_request_builds_valid_plan_and_rejects_invalid_keymap() {
+        let mut config = Bt2Config::zeroed();
+        let mut map = MapKeyRecord::identity();
+        map.keys[2] = KeyMap::from_bits(u32::MAX); // untouched raw sentinel
+        config.set_map_key(Slot::S1, &map);
+        let crc = config.recompute_crc();
+        let snapshot = ConfigSnapshot {
+            config,
+            stored_crc: crc,
+            computed_crc: crc,
+            crc_valid: true,
+        };
+
+        let req = ConfigWriteRequestDto {
+            slot: 0,
+            profile_name: Some("Speed".to_string()),
+            gamepad_mode: Some(0),
+            button_mappings: Some(vec![ButtonMappingEditDto {
+                index: 18, // P1
+                target_bits: KeyMap::B.bits(),
+            }]),
+            sticks: Some(StickEditDto {
+                left_start: 10,
+                left_end: 128,
+                right_start: 12,
+                right_end: 120,
+            }),
+            triggers: Some(TriggerEditDto {
+                left_start: 5,
+                left_end: 150,
+                right_start: 5,
+                right_end: 150,
+            }),
+            special_bits: Some(SpecialFeature::TRIGGER_SWAP.bits()),
+            rumble: Some(RumbleEditDto {
+                enabled: true,
+                left_level: 3,
+                right_level: 4,
+            }),
+            led: Some(LedEditDto {
+                category: "default".to_string(),
+                default_preset: "fire_ring".to_string(),
+                color_hex: "#F97316".to_string(),
+                bg_color_hex: "#DC2626".to_string(),
+                speed: 9,
+                colors_hex: Vec::new(),
+            }),
+        };
+
+        let (slot, plan) = build_config_write_plan(&snapshot, &req).expect("valid plan");
+        assert_eq!(slot, Slot::S1);
+        let prepared = plan.prepare(&snapshot).expect("prepare succeeds");
+        assert!(!prepared.is_noop());
+        assert_eq!(prepared.expected().profile_name(Slot::S1), "Speed");
+        assert_eq!(prepared.expected().map_key_entry(Slot::S1, ButtonIndex::P1), KeyMap::B);
+        // Untouched 0xFFFFFFFF entry was preserved.
+        assert_eq!(
+            prepared.expected().map_key_entry(Slot::S1, ButtonIndex::X).bits(),
+            u32::MAX
+        );
+        assert_eq!(prepared.expected().hotwheel_theme(Slot::S1).flag, 1);
+        assert_eq!(prepared.expected().hotwheel_theme(Slot::S1).speed, 9);
+
+        // Reject MY_NULL (227) and combined key masks.
+        for bad_bits in [KeyMap::MY_NULL.bits(), (KeyMap::A | KeyMap::B).bits()] {
+            let bad_req = ConfigWriteRequestDto {
+                slot: 0,
+                profile_name: None,
+                gamepad_mode: None,
+                button_mappings: Some(vec![ButtonMappingEditDto {
+                    index: 0,
+                    target_bits: bad_bits,
+                }]),
+                sticks: None,
+                triggers: None,
+                special_bits: None,
+                rumble: None,
+                led: None,
+            };
+            assert!(build_config_write_plan(&snapshot, &bad_req).is_err());
+        }
+    }
+
+    #[test]
+    fn macro_json_and_toml_roundtrip_and_validation() {
+        let export_req = MacroExportRequestDto {
+            format: "toml".to_string(),
+            name: "Jump".to_string(),
+            trigger_bits: KeyMap::P1.bits(),
+            cycles_num: 2,
+            interval_ms: 40,
+            steps: vec![
+                MacroStepInputDto {
+                    ms_times: 20,
+                    keys_bits: None,
+                    key_names: Some(vec!["A".to_string(), "R1".to_string()]),
+                    left_x: 127,
+                    left_y: 0,
+                    right_x: 127,
+                    right_y: 127,
+                    lt_value: 0,
+                    rt_value: 255,
+                },
+                MacroStepInputDto {
+                    ms_times: 50,
+                    keys_bits: Some(0),
+                    key_names: None,
+                    left_x: 127,
+                    left_y: 127,
+                    right_x: 127,
+                    right_y: 127,
+                    lt_value: 0,
+                    rt_value: 0,
+                },
+            ],
+        };
+
+        let toml_text = export_macro_format(&export_req).expect("toml export");
+        let parsed_toml = parse_macro_import(&toml_text).expect("toml import");
+        assert_eq!(parsed_toml.name, "Jump");
+        assert_eq!(parsed_toml.trigger_bits, KeyMap::P1.bits());
+        assert_eq!(parsed_toml.cycles_num, 2);
+        assert_eq!(parsed_toml.interval_ms, 40);
+        assert_eq!(parsed_toml.steps.len(), 2);
+        assert_eq!(parsed_toml.steps[0].key_names, vec!["A", "R1"]);
+
+        let mut json_req = export_req.clone();
+        json_req.format = "json".to_string();
+        let json_text = export_macro_format(&json_req).expect("json export");
+        let parsed_json = parse_macro_import(&json_text).expect("json import");
+        assert_eq!(parsed_json, parsed_toml);
+
+        // UI share code / JSON format also parses cleanly.
+        let ui_json = r#"{"name":"Dash","cycles":1,"intervalMs":10,"steps":[{"ms":30,"keys":["B"],"lx":127,"ly":127,"rx":127,"ry":127,"lt":0,"rt":0}]}"#;
+        let parsed_ui = parse_macro_import(ui_json).expect("ui json import");
+        assert_eq!(parsed_ui.name, "Dash");
+        assert_eq!(parsed_ui.steps[0].key_names, vec!["B"]);
+
+        // Reject invalid payloads.
+        assert!(parse_macro_import("").is_err());
+        assert!(parse_macro_import(r#"{"steps":[]}"#).is_err());
+        assert!(parse_macro_import(r#"{"steps":[{"ms":0,"keys":[]}]}"#).is_err());
+    }
+
+    #[test]
+    fn requeue_if_empty_saturates_dropped_count() {
+        let mut gate = LatestReportGate::new();
+        gate.push(InputReport::default());
+        gate.requeue_if_empty(InputReport::default(), u64::MAX);
+        let (_rep, dropped) = gate.take_ready().unwrap();
+        assert_eq!(dropped, u64::MAX);
     }
 }

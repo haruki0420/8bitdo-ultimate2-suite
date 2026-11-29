@@ -184,3 +184,113 @@ export interface InputReportEvent {
   battery: number;
   droppedReports: number;
 }
+
+export interface RecordingStatusEvent {
+  recording: boolean;
+  steps: number;
+  totalMs: number;
+}
+
+export interface BleDisconnectedEvent {
+  reason: string;
+}
+
+export interface RecordedMacroDto {
+  steps: MacroStepDto[];
+  totalMs: number;
+  quantized: boolean;
+}
+
+export interface BackupEntryDto {
+  backupId: string;
+  createdAt: string;
+  sizeBytes: number;
+  macroCount: number;
+  summary: string;
+}
+
+export interface ButtonMappingEditDto {
+  index: number;
+  targetBits: number;
+}
+
+export interface StickEditDto {
+  leftStart: number;
+  leftEnd: number;
+  rightStart: number;
+  rightEnd: number;
+}
+
+export interface TriggerEditDto {
+  leftStart: number;
+  leftEnd: number;
+  rightStart: number;
+  rightEnd: number;
+}
+
+export interface RumbleEditDto {
+  enabled: boolean;
+  leftLevel: number;
+  rightLevel: number;
+}
+
+export interface LedEditDto {
+  category: string;
+  defaultPreset: string;
+  colorHex: string;
+  bgColorHex: string;
+  speed: number;
+  colorsHex: string[];
+}
+
+export interface ConfigWriteRequestDto {
+  slot: number;
+  profileName?: string;
+  gamepadMode?: number;
+  buttonMappings?: ButtonMappingEditDto[];
+  sticks?: StickEditDto;
+  triggers?: TriggerEditDto;
+  specialBits?: number;
+  rumble?: RumbleEditDto;
+  led?: LedEditDto;
+}
+
+export interface MacroStepInputDto {
+  msTimes: number;
+  keysBits?: number;
+  keyNames?: string[];
+  leftX: number;
+  leftY: number;
+  rightX: number;
+  rightY: number;
+  ltValue: number;
+  rtValue: number;
+}
+
+export interface MacroWriteRequestDto {
+  slot: number;
+  index: number;
+  name: string;
+  triggerBits: number;
+  cyclesNum: number;
+  intervalMs: number;
+  steps: MacroStepInputDto[];
+}
+
+export interface MacroImportDto {
+  name: string;
+  triggerBits: number;
+  triggerName: string;
+  cyclesNum: number;
+  intervalMs: number;
+  steps: MacroStepDto[];
+}
+
+export interface MacroExportRequestDto {
+  format: "json" | "toml";
+  name: string;
+  triggerBits: number;
+  cyclesNum: number;
+  intervalMs: number;
+  steps: MacroStepInputDto[];
+}

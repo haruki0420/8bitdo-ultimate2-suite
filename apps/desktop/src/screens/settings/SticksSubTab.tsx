@@ -1,14 +1,25 @@
 import { useState } from "react";
 
-import { MinusIcon, PlusIcon, Switch } from "../../components";
+import { Button, MinusIcon, PlusIcon, Switch } from "../../components";
 import type { UiProfile } from "../../data/controller";
 
 export interface SticksSubTabProps {
   profile: UiProfile;
   onUpdateSticks: (next: UiProfile["sticks"]) => void;
+  onWrite?: () => void;
+  writing?: boolean;
+  writeDisabled?: boolean;
+  writeDisabledReason?: string;
 }
 
-export function SticksSubTab({ profile, onUpdateSticks }: SticksSubTabProps) {
+export function SticksSubTab({
+  profile,
+  onUpdateSticks,
+  onWrite,
+  writing = false,
+  writeDisabled = false,
+  writeDisabledReason,
+}: SticksSubTabProps) {
   const [side, setSide] = useState<"left" | "right">("left");
   const [previewPos, setPreviewPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const isLeft = side === "left";
@@ -251,9 +262,22 @@ export function SticksSubTab({ profile, onUpdateSticks }: SticksSubTabProps) {
         ))}
       </div>
 
-      <p className="px-1 text-micro text-on-surface-variant">
-        0x600F 公式 UI 準拠: スティック感度カーブ・キャリブレーションは非搭載です。
-      </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="px-1 text-micro text-on-surface-variant">
+          0x600F 公式 UI 準拠: スティック感度カーブ・キャリブレーションは非搭載です。
+        </p>
+        {onWrite && (
+          <Button
+            size="sm"
+            loading={writing}
+            disabled={writeDisabled}
+            disabledReason={writeDisabledReason}
+            onClick={onWrite}
+          >
+            スティック設定を書き込む
+          </Button>
+        )}
+      </div>
     </div>
   );
 }

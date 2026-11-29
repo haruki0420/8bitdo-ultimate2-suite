@@ -1,10 +1,10 @@
 import { useState } from "react";
 
 import {
-  Banner,
   Button,
   CopyIcon,
   Dialog,
+  EmptyState,
   PencilIcon,
   TabPanel,
   Tabs,
@@ -14,6 +14,7 @@ import {
   getSlotFlagMeta,
   makeDefaultButtons,
   roleLabel,
+  type ConfigWriteSection,
   type UiProfile,
 } from "../data/controller";
 import { ButtonsSubTab } from "./settings/ButtonsSubTab";
@@ -34,6 +35,13 @@ const SUB_TABS: readonly TabItem[] = [
 ];
 
 export interface SettingsScreenProps {
+  connected?: boolean;
+  isDemoPreview?: boolean;
+  hasDeviceState?: boolean;
+  readingState?: boolean;
+  writing?: boolean;
+  switchingSlot?: number | null;
+  recording?: boolean;
   profiles: UiProfile[];
   activeSlotIndex: number;
   curSlot: number;
@@ -41,9 +49,19 @@ export interface SettingsScreenProps {
   onUpdateProfile: (idx: number, updater: (prev: UiProfile) => UiProfile) => void;
   onCycleProfile: () => void;
   onOpenMacros: () => void;
+  onSwitchProfile?: (idx: number) => void;
+  onWriteConfig?: (slotIndex: number, section: ConfigWriteSection) => void;
+  onReadState?: () => void;
 }
 
 export function SettingsScreen({
+  connected = true,
+  isDemoPreview = true,
+  hasDeviceState = true,
+  readingState = false,
+  writing = false,
+  switchingSlot = null,
+  recording = false,
   profiles,
   activeSlotIndex,
   curSlot,
@@ -51,17 +69,45 @@ export function SettingsScreen({
   onUpdateProfile,
   onCycleProfile,
   onOpenMacros,
+  onSwitchProfile,
+  onWriteConfig,
+  onReadState,
 }: SettingsScreenProps) {
   const [subTab, setSubTab] = useState<SettingsSubTabId>("buttons");
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState("");
   const [actionModal, setActionModal] = useState<"copy" | "delete" | null>(null);
 
+  if (!isDemoPreview && connected && !hasDeviceState) {
+    return (
+      <div className="space-y-6">
+        <h1 className="text-display font-normal tracking-display text-on-surface">設定</h1>
+        <EmptyState
+          message="コントローラの設定データをまだ読み込めていません。"
+          instruction="接続中のコントローラから 2768 バイトの設定を読み込んでから編集してください。"
+          action={
+            onReadState ? (
+              <Button onClick={onReadState} loading={readingState}>
+                現在値を読み込む
+              </Button>
+            ) : undefined
+          }
+        />
+      </div>
+    );
+  }
+
   const profile = profiles[activeSlotIndex] ?? profiles[0];
   if (!profile) return null;
 
   const flagMeta = getSlotFlagMeta(profile.slotFlag);
   const isCurrentLoaded = curSlot === activeSlotIndex;
+  const writeDisabled = (!isDemoPreview && !connected) || recording || writing;
+  const writeDisabledReason = !isDemoPreview && !connected
+    ? "先にコントローラへ接続してください。"
+    : recording
+      ? "記録中は書き込めません。先に「記録を停止」を押してください。"
+      : undefined;
 
   const commitName = () => {
     const trimmed = draftName.trim();
@@ -77,17 +123,13 @@ export function SettingsScreen({
         <div>
           <h1 className="text-display font-normal tracking-display text-on-surface">設定</h1>
           <p className="mt-1 text-body text-on-surface-variant">
-            公式 6 タブ構成（ボタン・スティック・トリガー・振動・マクロ・RGB）の編集プレビューです。
+            公式 6 タブ構成（ボタン・スティック・トリガー・振動・マクロ・RGB）を編集してコントローラへ書き込みます。
           </p>
         </div>
         <span className="rounded-xs bg-surface-container px-2.5 py-1 font-mono text-micro text-on-surface-variant">
           0x600F 公式 UI 非搭載: ジャイロ
         </span>
       </div>
-
-      <Banner tone="info" title="P2 読み取り専用プレビュー">
-        ここでの編集はローカルの画面プレビューと右レールの差分件数にのみ反映され、実機への書き込み（cmd=0x0001 / Save）は P3〜P5 で実装します。
-      </Banner>
 
       {/* プロファイル選択カード */}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
@@ -96,49 +138,72 @@ export function SettingsScreen({
           const selected = idx === activeSlotIndex;
           const loaded = idx === curSlot;
           return (
-            <button
+            <div
               key={p.id}
-              type="button"
-              onClick={() => {
-                onSelectSlot(idx);
-                setEditingName(false);
-              }}
-              className={`cursor-pointer rounded-xl border p-3.5 text-left transition-colors ${
+              className={`rounded-xl border p-3.5 transition-colors ${
                 selected
                   ? "border-primary bg-primary-container/35"
                   : "border-surface-highest bg-surface-lowest hover:bg-surface-low"
               }`}
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="truncate text-ui font-semibold text-on-surface">
-                  P{p.id} — {p.name}
-                </span>
-                {loaded && (
-                  <span className="shrink-0 rounded-xs bg-primary px-2 py-0.5 text-micro font-semibold text-on-primary">
-                    読込中
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectSlot(idx);
+                  setEditingName(false);
+                }}
+                className="w-full cursor-pointer text-left"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-ui font-semibold text-on-surface">
+                    P{p.id} — {p.name}
                   </span>
-                )}
-              </div>
-              <div className="mt-2">
-                <span
-                  className={`rounded-xs px-2 py-0.5 font-mono text-micro font-semibold ${
-                    meta.tone === "primary"
-                      ? "bg-primary-container text-on-primary-container"
-                      : meta.tone === "error"
-                        ? "bg-error-container text-on-error-container"
-                        : "bg-surface-high text-on-surface-variant"
-                  }`}
-                >
-                  {p.slotFlag} ({meta.label})
-                </span>
-              </div>
-            </button>
+                  {loaded && (
+                    <span className="shrink-0 rounded-xs bg-primary px-2 py-0.5 text-micro font-semibold text-on-primary">
+                      読み込み中
+                    </span>
+                  )}
+                </div>
+                <div className="mt-2">
+                  <span
+                    className={`rounded-xs px-2 py-0.5 font-mono text-micro font-semibold ${
+                      meta.tone === "primary"
+                        ? "bg-primary-container text-on-primary-container"
+                        : meta.tone === "error"
+                          ? "bg-error-container text-on-error-container"
+                          : "bg-surface-high text-on-surface-variant"
+                    }`}
+                  >
+                    {p.slotFlag} ({meta.label})
+                  </span>
+                </div>
+              </button>
+              {onSwitchProfile && (
+                <div className="mt-3 flex justify-end">
+                  <Button
+                    size="sm"
+                    variant={loaded ? "tonal" : "secondary"}
+                    loading={switchingSlot === idx}
+                    disabled={
+                      (!isDemoPreview && !connected) ||
+                      recording ||
+                      writing ||
+                      switchingSlot !== null ||
+                      loaded
+                    }
+                    onClick={() => onSwitchProfile(idx)}
+                  >
+                    {loaded ? "アクティブ中" : `P${p.id} へ切り替え`}
+                  </Button>
+                </div>
+              )}
+            </div>
           );
         })}
       </div>
 
       {/* プロファイルヘッダ＆ライフサイクル操作 */}
-      <div className="rounded-xl border border-surface-highest bg-surface-lowest px-5 py-4 space-y-3">
+      <div className="space-y-3 rounded-xl border border-surface-highest bg-surface-lowest px-5 py-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             {editingName ? (
@@ -201,11 +266,22 @@ export function SettingsScreen({
             </Button>
             <Button size="sm" variant="secondary" onClick={() => setActionModal("copy")}>
               <CopyIcon />
-              <span>複製プレビュー</span>
+              <span>複製</span>
             </Button>
             <Button size="sm" variant="danger" onClick={() => setActionModal("delete")}>
-              削除プレビュー
+              削除
             </Button>
+            {onWriteConfig && (
+              <Button
+                size="sm"
+                loading={writing}
+                disabled={writeDisabled}
+                disabledReason={writeDisabledReason}
+                onClick={() => onWriteConfig(activeSlotIndex, "all")}
+              >
+                プロファイルを書き込む
+              </Button>
+            )}
           </div>
         </div>
 
@@ -234,6 +310,10 @@ export function SettingsScreen({
                 }))
               }
               onCycleProfile={onCycleProfile}
+              onWrite={onWriteConfig ? () => onWriteConfig(activeSlotIndex, "buttons") : undefined}
+              writing={writing}
+              writeDisabled={writeDisabled}
+              writeDisabledReason={writeDisabledReason}
             />
           )}
 
@@ -243,6 +323,10 @@ export function SettingsScreen({
               onUpdateSticks={(sticks) =>
                 onUpdateProfile(activeSlotIndex, (prev) => ({ ...prev, sticks }))
               }
+              onWrite={onWriteConfig ? () => onWriteConfig(activeSlotIndex, "sticks") : undefined}
+              writing={writing}
+              writeDisabled={writeDisabled}
+              writeDisabledReason={writeDisabledReason}
             />
           )}
 
@@ -252,6 +336,10 @@ export function SettingsScreen({
               onUpdateTriggers={(triggers) =>
                 onUpdateProfile(activeSlotIndex, (prev) => ({ ...prev, triggers }))
               }
+              onWrite={onWriteConfig ? () => onWriteConfig(activeSlotIndex, "triggers") : undefined}
+              writing={writing}
+              writeDisabled={writeDisabled}
+              writeDisabledReason={writeDisabledReason}
             />
           )}
 
@@ -261,6 +349,10 @@ export function SettingsScreen({
               onUpdateRumble={(rumble) =>
                 onUpdateProfile(activeSlotIndex, (prev) => ({ ...prev, rumble }))
               }
+              onWrite={onWriteConfig ? () => onWriteConfig(activeSlotIndex, "rumble") : undefined}
+              writing={writing}
+              writeDisabled={writeDisabled}
+              writeDisabledReason={writeDisabledReason}
             />
           )}
 
@@ -272,7 +364,7 @@ export function SettingsScreen({
                     P{profile.id} マクロ一覧（M1〜M4）
                   </h2>
                   <p className="mt-0.5 text-meta text-on-surface-variant">
-                    1 ms ステップ編集・共有コード・ライブラリ管理は「マクロ」画面で行えます。
+                    1 ms ステップ編集・20 ms 入力記録・JSON/TOML 入出力は「マクロ」画面で行えます。
                   </p>
                 </div>
                 <Button variant="tonal" size="sm" onClick={onOpenMacros}>
@@ -308,6 +400,10 @@ export function SettingsScreen({
               onUpdateLed={(led) =>
                 onUpdateProfile(activeSlotIndex, (prev) => ({ ...prev, led }))
               }
+              onWrite={onWriteConfig ? () => onWriteConfig(activeSlotIndex, "led") : undefined}
+              writing={writing}
+              writeDisabled={writeDisabled}
+              writeDisabledReason={writeDisabledReason}
             />
           )}
         </TabPanel>
@@ -315,7 +411,7 @@ export function SettingsScreen({
 
       <Dialog
         open={actionModal !== null}
-        title={actionModal === "copy" ? "プロファイル複製プレビュー" : "プロファイル削除プレビュー"}
+        title={actionModal === "copy" ? "プロファイル複製" : "プロファイル削除"}
         onClose={() => setActionModal(null)}
         footer={
           <Button variant="secondary" size="sm" onClick={() => setActionModal(null)}>
@@ -326,7 +422,7 @@ export function SettingsScreen({
         {actionModal === "copy" ? (
           <div className="space-y-2.5">
             <p className="text-meta text-on-surface-variant">
-              コピー元: P{profile.id} — {profile.name}（P3 実装時に 392 B / 8 B 予約領域を含めて複製します）
+              コピー元: P{profile.id} — {profile.name} の内容をローカル編集へ複製します。
             </p>
             {profiles.map((dst, idx) => {
               const isSelf = idx === activeSlotIndex;
@@ -364,7 +460,7 @@ export function SettingsScreen({
               <strong>
                 P{profile.id} — {profile.name}
               </strong>{" "}
-              を削除するプレビューです（P3 実装時に `slot_flags[{activeSlotIndex}] = 0x00000000` + Save を送信）。
+              のローカル編集内容を初期状態（slot_flags[{activeSlotIndex}] = 0x00000000）へリセットします。
             </p>
             <Button
               variant="danger"
@@ -379,7 +475,7 @@ export function SettingsScreen({
                 setActionModal(null);
               }}
             >
-              プレビュー上で削除
+              編集内容をリセット
             </Button>
           </div>
         )}

@@ -3,9 +3,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Dialog, Toast, type StickLedStyle, type ToastTone } from "./components";
 import { RGB_PREVIEW_COLORS } from "./design/tokens";
 import {
+  buildConfigWriteRequest,
   countProfileChanges,
   effectiveProfileLed,
+  macroStepDtosToUi,
   slotSummaryToUiProfile,
+  uiMacroToExportRequest,
+  uiMacroToWriteRequest,
+  type ConfigWriteSection,
   type UiMacro,
   type UiProfile,
 } from "./data/controller";
@@ -20,18 +25,32 @@ import { getAppInfo, type AppInfo } from "./lib/app-info";
 import {
   bleConnect,
   bleDisconnect,
+  bleListBackups,
   bleReadState,
+  bleRestoreBackup,
   bleScan,
   bleStartInputMonitor,
+  bleStartMacroRecording,
   bleStopInputMonitor,
+  bleStopMacroRecording,
+  bleSwitchProfile,
+  bleWriteConfig,
+  bleWriteMacro,
+  listenBleDisconnected,
   listenInputReport,
+  listenRecordingStatus,
+  macroExportFormat,
+  macroParseImport,
 } from "./lib/ble";
 import type {
+  BackupEntryDto,
   BleScanDevice,
   ConnectionInfo,
   DeviceStateDto,
   InputReportEvent,
   LogEntryDto,
+  MacroImportDto,
+  RecordingStatusEvent,
   TransportKind,
 } from "./lib/connection";
 import { CurrentValuesScreen } from "./screens/CurrentValuesScreen";
@@ -95,6 +114,14 @@ export function App() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [deviceState, setDeviceState] = useState<DeviceStateDto | null>(null);
 
+  const [writing, setWriting] = useState(false);
+  const [switchingSlot, setSwitchingSlot] = useState<number | null>(null);
+  const [recording, setRecording] = useState(false);
+  const [recordingStatus, setRecordingStatus] = useState<RecordingStatusEvent | null>(null);
+  const [backups, setBackups] = useState<BackupEntryDto[]>([]);
+  const [loadingBackups, setLoadingBackups] = useState(false);
+  const [restoringBackupId, setRestoringBackupId] = useState<string | null>(null);
+
   const [monitoring, setMonitoring] = useState(false);
   const [monitorError, setMonitorError] = useState<string | null>(null);
   const [liveReport, setLiveReport] = useState<InputReportEvent | null>(null);
@@ -115,6 +142,10 @@ export function App() {
 
   const notify = useCallback((tone: ToastTone, title: string, meta?: string) => {
     setToast({ tone, title, meta });
+  }, []);
+
+  const handleCloseToast = useCallback(() => {
+    setToast(null);
   }, []);
 
   useEffect(() => {
@@ -180,6 +211,50 @@ export function App() {
     };
   }, [monitoring, ipcError]);
 
+  useEffect(() => {
+    if (connection === null || ipcError !== null) {
+      return;
+    }
+    let unlistenRec: (() => void) | null = null;
+    let unlistenDisc: (() => void) | null = null;
+    let active = true;
+
+    listenRecordingStatus((status) => {
+      if (!active) return;
+      setRecording(status.recording);
+      setRecordingStatus(status.recording ? status : null);
+    })
+      .then((unlisten) => {
+        if (active) unlistenRec = unlisten;
+        else unlisten();
+      })
+      .catch(() => undefined);
+
+    listenBleDisconnected((payload) => {
+      if (!active) return;
+      setConnection(null);
+      setDeviceState(null);
+      setMonitoring(false);
+      setRecording(false);
+      setRecordingStatus(null);
+      setLiveReport(null);
+      setBackups([]);
+      appendUiLog("warn", `BLE 接続が切断されました: ${payload.reason}`);
+      notify("danger", "BLE 接続が切断されました", payload.reason);
+    })
+      .then((unlisten) => {
+        if (active) unlistenDisc = unlisten;
+        else unlisten();
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+      if (unlistenRec !== null) unlistenRec();
+      if (unlistenDisc !== null) unlistenDisc();
+    };
+  }, [connection, ipcError, appendUiLog, notify]);
+
   const isPreview = ipcError !== null;
   const effectiveConnection = isPreview && demoConnected ? DEMO_CONNECTION : connection;
   const isConnected = effectiveConnection !== null;
@@ -190,13 +265,29 @@ export function App() {
       const mapped = state.slots.map(slotSummaryToUiProfile);
       setProfiles(mapped);
       setSavedProfiles(cloneProfiles(mapped));
-      const nextCur = state.config.curSlot !== null && state.config.curSlot >= 1 && state.config.curSlot <= 3
-        ? state.config.curSlot - 1
-        : 0;
+      const nextCur =
+        state.config.curSlot !== null && state.config.curSlot >= 0 && state.config.curSlot <= 2
+          ? state.config.curSlot
+          : state.config.curSlotRaw === 4
+            ? 4
+            : 0;
       setCurSlot(nextCur);
-      setActiveSlotIndex(nextCur);
+      setActiveSlotIndex(nextCur <= 2 ? nextCur : 0);
     }
   }, []);
+
+  const refreshBackups = useCallback(async () => {
+    if (isPreview) return;
+    setLoadingBackups(true);
+    try {
+      const list = await bleListBackups();
+      setBackups(list);
+    } catch {
+      // Ignore listing error when directory is not initialized yet.
+    } finally {
+      setLoadingBackups(false);
+    }
+  }, [isPreview]);
 
   const handleScan = useCallback(async () => {
     if (isPreview) return;
@@ -244,8 +335,10 @@ export function App() {
       try {
         const info = await bleConnect(address);
         setConnection(info);
+        setDeviceState(null);
         appendUiLog("info", `${info.name} (${info.address}, MTU ${info.mtu}) に接続しました`);
         notify("success", `${info.name} に接続しました`, `MTU ${info.mtu}`);
+        void refreshBackups();
         setReadingState(true);
         try {
           const state = await bleReadState();
@@ -262,30 +355,36 @@ export function App() {
         setConnectingAddress(null);
       }
     },
-    [isPreview, applyDeviceState, appendUiLog, notify],
+    [isPreview, applyDeviceState, appendUiLog, notify, refreshBackups],
   );
 
   const handleDisconnect = useCallback(async () => {
     if (isPreview) {
       setDemoConnected(false);
       setMonitoring(false);
+      setRecording(false);
+      setRecordingStatus(null);
       return;
     }
     setActionError(null);
     try {
       await bleStopInputMonitor().catch(() => undefined);
-      setMonitoring(false);
-      setLiveReport(null);
       await bleDisconnect();
-      setConnection(null);
-      setDeviceState(null);
       appendUiLog("info", "BLE セッションを切断しました");
       notify("warning", "コントローラを切断しました");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setActionError(msg);
-      appendUiLog("error", `切断失敗: ${msg}`);
-      notify("danger", "切断に失敗しました", msg);
+      appendUiLog("warn", `切断処理で警告が発生しました: ${msg}`);
+      notify("warning", "切断処理がタイムアウトまたは一部未完了です", msg);
+    } finally {
+      setConnection(null);
+      setDeviceState(null);
+      setMonitoring(false);
+      setRecording(false);
+      setRecordingStatus(null);
+      setLiveReport(null);
+      setBackups([]);
     }
   }, [isPreview, appendUiLog, notify]);
 
@@ -323,6 +422,210 @@ export function App() {
     }
   }, [isPreview, appendUiLog]);
 
+  const handleSwitchProfile = useCallback(
+    async (slotIdx: number) => {
+      if (isPreview) {
+        setCurSlot(slotIdx);
+        setActiveSlotIndex(slotIdx);
+        notify("success", `P${slotIdx + 1} へ切り替えました（デモ）`);
+        return;
+      }
+      if (recording || writing) return;
+      setSwitchingSlot(slotIdx);
+      setActionError(null);
+      try {
+        const state = await bleSwitchProfile(slotIdx);
+        applyDeviceState(state);
+        appendUiLog("info", `プロファイルを P${slotIdx + 1} へ切り替えました (0x0015)`);
+        notify("success", `プロファイル P${slotIdx + 1} へ切り替えました`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setActionError(msg);
+        appendUiLog("error", `プロファイル切替失敗: ${msg}`);
+        notify("danger", "プロファイル切替に失敗しました", msg);
+      } finally {
+        setSwitchingSlot(null);
+      }
+    },
+    [isPreview, recording, writing, applyDeviceState, appendUiLog, notify],
+  );
+
+  const handleWriteConfig = useCallback(
+    async (slotIndex: number, section: ConfigWriteSection) => {
+      const targetProfile = profiles[slotIndex];
+      if (!targetProfile) return;
+      if (isPreview) {
+        setSavedProfiles(cloneProfiles(profiles));
+        notify("success", `P${slotIndex + 1} の変更を反映しました（デモ）`);
+        return;
+      }
+      if (recording || writing) {
+        notify("warning", "別の処理が実行中、または記録中です");
+        return;
+      }
+      setWriting(true);
+      setActionError(null);
+      try {
+        const req = buildConfigWriteRequest(
+          slotIndex,
+          targetProfile,
+          savedProfiles[slotIndex],
+          section,
+        );
+        const state = await bleWriteConfig(req);
+        applyDeviceState(state);
+        appendUiLog("info", `P${slotIndex + 1} の 2768 B 設定を書き込みました`);
+        notify("success", `P${slotIndex + 1} の設定を書き込みました`);
+        void refreshBackups();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setActionError(msg);
+        appendUiLog("error", `設定書き込み失敗: ${msg}`);
+        notify("danger", "設定の書き込みに失敗しました", msg);
+      } finally {
+        setWriting(false);
+      }
+    },
+    [profiles, savedProfiles, isPreview, recording, writing, applyDeviceState, appendUiLog, notify, refreshBackups],
+  );
+
+  const handleStartMacroRecording = useCallback(async () => {
+    if (isPreview) {
+      setRecording(true);
+      setRecordingStatus({ recording: true, steps: 0, totalMs: 0 });
+      notify("success", "入力記録を開始しました（デモ）");
+      return;
+    }
+    try {
+      await bleStartMacroRecording();
+      setRecording(true);
+      setRecordingStatus({ recording: true, steps: 0, totalMs: 0 });
+      appendUiLog("info", "マクロ入力記録を開始しました (20 ms)");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendUiLog("error", `マクロ記録開始失敗: ${msg}`);
+      notify("danger", "記録を開始できませんでした", msg);
+    }
+  }, [isPreview, appendUiLog, notify]);
+
+  const handleStopMacroRecording = useCallback(
+    async (slotIndex: number, macroIndex: number) => {
+      if (isPreview) {
+        setRecording(false);
+        setRecordingStatus(null);
+        notify("success", "入力記録を停止しました（デモ）");
+        return;
+      }
+      try {
+        const res = await bleStopMacroRecording();
+        setRecording(false);
+        setRecordingStatus(null);
+        if (res.steps.length === 0) {
+          notify(
+            "warning",
+            "有効な入力が記録されませんでした",
+            "ボタンやスティックを操作してから停止してください",
+          );
+          return;
+        }
+        const uiSteps = macroStepDtosToUi(res.steps);
+        setProfiles((prev) =>
+          prev.map((p, sIdx) =>
+            sIdx === slotIndex
+              ? {
+                  ...p,
+                  macros: p.macros.map((m, mIdx) =>
+                    mIdx === macroIndex ? { ...m, steps: uiSteps } : m,
+                  ),
+                }
+              : p,
+          ),
+        );
+        appendUiLog(
+          "info",
+          `マクロ記録完了: ${res.steps.length} ステップ / ${res.totalMs} ms`,
+        );
+        notify(
+          "success",
+          `${res.steps.length} ステップ (${res.totalMs} ms) を記録しました`,
+          res.quantized ? "200 ステップ上限のため軸量子化を適用しました" : undefined,
+        );
+      } catch (err) {
+        setRecording(false);
+        setRecordingStatus(null);
+        const msg = err instanceof Error ? err.message : String(err);
+        appendUiLog("error", `マクロ記録停止失敗: ${msg}`);
+        notify("danger", "記録の停止に失敗しました", msg);
+      }
+    },
+    [isPreview, appendUiLog, notify],
+  );
+
+  const handleWriteMacro = useCallback(
+    async (slotIndex: number, macroIndex: number, macro: UiMacro) => {
+      if (isPreview) {
+        setSavedProfiles(cloneProfiles(profiles));
+        notify("success", `M${macroIndex + 1} を書き込みました（デモ）`);
+        return;
+      }
+      if (recording || writing) return;
+      setWriting(true);
+      setActionError(null);
+      try {
+        const req = uiMacroToWriteRequest(slotIndex, macroIndex, macro);
+        const state = await bleWriteMacro(req);
+        applyDeviceState(state);
+        appendUiLog("info", `P${slotIndex + 1} M${macroIndex + 1} マクロを書き込みました`);
+        notify("success", `マクロ P${slotIndex + 1} M${macroIndex + 1} を書き込みました`);
+        void refreshBackups();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setActionError(msg);
+        appendUiLog("error", `マクロ書き込み失敗: ${msg}`);
+        notify("danger", "マクロの書き込みに失敗しました", msg);
+      } finally {
+        setWriting(false);
+      }
+    },
+    [profiles, isPreview, recording, writing, applyDeviceState, appendUiLog, notify, refreshBackups],
+  );
+
+  const handleRestoreBackup = useCallback(
+    async (backupId: string) => {
+      if (isPreview || recording || writing) return;
+      setRestoringBackupId(backupId);
+      setWriting(true);
+      setActionError(null);
+      try {
+        const state = await bleRestoreBackup(backupId);
+        applyDeviceState(state);
+        appendUiLog("info", `バックアップ ${backupId} から復元しました`);
+        notify("success", "バックアップから復元しました", backupId);
+        void refreshBackups();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setActionError(msg);
+        appendUiLog("error", `バックアップ復元失敗: ${msg}`);
+        notify("danger", "バックアップの復元に失敗しました", msg);
+      } finally {
+        setRestoringBackupId(null);
+        setWriting(false);
+      }
+    },
+    [isPreview, recording, writing, applyDeviceState, appendUiLog, notify, refreshBackups],
+  );
+
+  const handleImportMacroText = useCallback(async (text: string): Promise<MacroImportDto> => {
+    return macroParseImport(text);
+  }, []);
+
+  const handleExportMacroFormat = useCallback(
+    async (format: "json" | "toml", macro: UiMacro): Promise<string> => {
+      return macroExportFormat(uiMacroToExportRequest(format, macro));
+    },
+    [],
+  );
+
   const handleUpdateProfile = useCallback(
     (idx: number, updater: (prev: UiProfile) => UiProfile) => {
       setProfiles((prev) => prev.map((p, i) => (i === idx ? updater(p) : p)));
@@ -348,14 +651,18 @@ export function App() {
   }, []);
 
   const previewChangesCount = useMemo(() => {
+    if (!isPreview && connection !== null && deviceState === null) {
+      return 0;
+    }
     return profiles.reduce((acc, p, idx) => {
       const saved = savedProfiles[idx];
       return saved ? acc + countProfileChanges(p, saved) : acc;
     }, 0);
-  }, [profiles, savedProfiles]);
+  }, [profiles, savedProfiles, isPreview, connection, deviceState]);
 
+  const hideDemoSlotInLive = !isPreview && connection !== null && deviceState === null;
   const activeProfile = profiles[activeSlotIndex] ?? profiles[0];
-  const ledStyle: StickLedStyle = activeProfile
+  const ledStyle: StickLedStyle = !hideDemoSlotInLive && activeProfile
     ? effectiveProfileLed(activeProfile)
     : { mode: "off", color: RGB_PREVIEW_COLORS.mutedRing };
   const batteryRaw = liveReport?.battery ?? (isPreview && demoConnected ? 0x64 : null);
@@ -389,8 +696,8 @@ export function App() {
           connection={effectiveConnection}
           transport={transport}
           activeSlotIndex={activeSlotIndex}
-          activeSlotName={activeProfile?.name}
-          activeSlotFlag={activeProfile?.slotFlag}
+          activeSlotName={hideDemoSlotInLive ? undefined : activeProfile?.name}
+          activeSlotFlag={hideDemoSlotInLive ? undefined : activeProfile?.slotFlag}
           ledStyle={ledStyle}
           batteryRaw={batteryRaw}
         />
@@ -417,10 +724,17 @@ export function App() {
                   actionError={actionError}
                   deviceState={deviceState}
                   batteryRaw={batteryRaw}
+                  backups={backups}
+                  loadingBackups={loadingBackups}
+                  restoringBackupId={restoringBackupId}
+                  writing={writing}
+                  recording={recording}
                   onScan={handleScan}
                   onConnect={handleConnect}
                   onDisconnect={handleDisconnect}
                   onReadState={handleReadState}
+                  onRefreshBackups={refreshBackups}
+                  onRestoreBackup={handleRestoreBackup}
                 />
               )}
 
@@ -456,18 +770,35 @@ export function App() {
 
               {activeView === "settings" && (
                 <SettingsScreen
+                  connected={isConnected}
+                  isDemoPreview={isPreview}
+                  hasDeviceState={deviceState !== null}
+                  readingState={readingState}
+                  writing={writing}
+                  switchingSlot={switchingSlot}
+                  recording={recording}
                   profiles={profiles}
                   activeSlotIndex={activeSlotIndex}
                   curSlot={curSlot}
                   onSelectSlot={setActiveSlotIndex}
                   onUpdateProfile={handleUpdateProfile}
-                  onCycleProfile={() => setCurSlot((prev) => (prev + 1) % 3)}
+                  onCycleProfile={() => handleSwitchProfile((curSlot + 1) % 3)}
                   onOpenMacros={() => setActiveView("macros")}
+                  onSwitchProfile={handleSwitchProfile}
+                  onWriteConfig={handleWriteConfig}
+                  onReadState={handleReadState}
                 />
               )}
 
               {activeView === "macros" && (
                 <MacrosScreen
+                  connected={isConnected}
+                  isDemoPreview={isPreview}
+                  hasDeviceState={deviceState !== null}
+                  readingState={readingState}
+                  writing={writing}
+                  recording={recording}
+                  recordingStatus={recordingStatus}
                   profiles={profiles}
                   activeSlotIndex={activeSlotIndex}
                   onSelectSlot={setActiveSlotIndex}
@@ -476,6 +807,12 @@ export function App() {
                   onSaveToLibrary={handleSaveToLibrary}
                   onDeleteFromLibrary={handleDeleteFromLibrary}
                   onNotify={notify}
+                  onStartRecording={handleStartMacroRecording}
+                  onStopRecording={handleStopMacroRecording}
+                  onWriteMacro={handleWriteMacro}
+                  onImportMacroText={handleImportMacroText}
+                  onExportMacroFormat={handleExportMacroFormat}
+                  onReadState={handleReadState}
                 />
               )}
 
@@ -492,7 +829,12 @@ export function App() {
             <SafetyRail
               previewChangesCount={previewChangesCount}
               connected={isConnected}
+              isDemoPreview={isPreview}
               crcValid={deviceState ? deviceState.config.crcValid : null}
+              writing={writing}
+              recording={recording}
+              backupsCount={backups.length}
+              onWriteActiveProfile={() => handleWriteConfig(activeSlotIndex, "all")}
             />
           </aside>
         </div>
@@ -504,7 +846,7 @@ export function App() {
             tone={toast.tone}
             title={toast.title}
             meta={toast.meta}
-            onClose={() => setToast(null)}
+            onClose={handleCloseToast}
           />
         </div>
       )}

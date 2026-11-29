@@ -1,5 +1,12 @@
 import { COLORS, RGB_PREVIEW_COLORS } from "../design/tokens";
-import type { SlotSummaryDto, TransportKind } from "../lib/connection";
+import type {
+  ConfigWriteRequestDto,
+  MacroExportRequestDto,
+  MacroStepDto,
+  MacroWriteRequestDto,
+  SlotSummaryDto,
+  TransportKind,
+} from "../lib/connection";
 
 export interface ButtonDef {
   id: string;
@@ -324,6 +331,7 @@ export interface UiMacro {
   intervalMs: number;
   useUniformInterval: boolean;
   uniformIntervalMs: number;
+  maxStepsFromDevice?: number;
   steps: UiMacroStep[];
 }
 
@@ -341,6 +349,7 @@ export interface UiLedConfig {
 export interface UiProfile {
   id: number;
   slotFlag: string;
+  specialBits: number;
   name: string;
   buttons: Record<string, string>;
   sticks: {
@@ -471,6 +480,7 @@ export function slotSummaryToUiProfile(slot: SlotSummaryDto): UiProfile {
   return {
     id: slot.slotNumber,
     slotFlag: slot.slotFlagHex,
+    specialBits: slot.specialBits,
     name: slot.name,
     buttons,
     sticks: {
@@ -519,6 +529,7 @@ export function slotSummaryToUiProfile(slot: SlotSummaryDto): UiProfile {
       intervalMs: m.intervalMs,
       useUniformInterval: m.intervalMs === 30,
       uniformIntervalMs: m.intervalMs > 0 ? m.intervalMs : 30,
+      maxStepsFromDevice: m.maxSteps,
       steps: m.steps.map((s) => ({
         ms: s.msTimes,
         keys: s.keyNames,
@@ -685,4 +696,220 @@ export function serializeMacroToml(macro: {
     lines.push("");
   }
   return lines.join("\n");
+}
+
+const ROLE_TO_KEYMAP_BITS: Record<string, number> = {
+  None: 0,
+  none: 0,
+  Start: 0x0000_0001,
+  L3: 0x0000_0002,
+  R3: 0x0000_0004,
+  Select: 0x0000_0008,
+  X: 0x0000_0010,
+  Y: 0x0000_0020,
+  Right: 0x0000_0040,
+  Left: 0x0000_0080,
+  Down: 0x0000_0100,
+  Up: 0x0000_0200,
+  L1: 0x0000_0400,
+  R1: 0x0000_0800,
+  B: 0x0000_1000,
+  A: 0x0000_2000,
+  L2: 0x0000_4000,
+  R2: 0x0000_8000,
+  Turbo: 0x0001_0000,
+  Home: 0x0002_0000,
+  Logo: 124,
+  BT_CON: 0x0004_0000,
+  P3: 0x0020_0000,
+  L4: 0x0020_0000,
+  ScreenShot: 0x0040_0000,
+  Share: 123,
+  Turbo_3: 0x0080_0000,
+  Turbo_Auto: 0x0100_0000,
+  P1: 0x0200_0000,
+  PL: 0x0200_0000,
+  P2: 0x0400_0000,
+  PR: 0x0400_0000,
+  Swap: 0x0800_0000,
+  P4: 0x4000_0000,
+  R4: 0x4000_0000,
+  M1: 119,
+  M2: 120,
+  M3: 121,
+  M4: 122,
+};
+
+/** 22 物理ボタンの wire 順インデックス対応表。 */
+const WIRE_BUTTON_ORDER = [
+  "A", "B", "X", "Y", "L1", "R1", "L2", "R2", "L3", "R3",
+  "minus", "plus", "Star", "Home", "up", "down", "left", "right",
+  "PL", "PR", "L4", "R4",
+] as const;
+
+/** UI ロール文字列を `KeyMap` 32-bit 定数へ変換する。 */
+export function uiRoleToTargetBits(role: string): number {
+  return ROLE_TO_KEYMAP_BITS[role] ?? 0;
+}
+
+/** UI の特殊機能トグルから `SpecialFeature` ビットマスクを再構成する。 */
+export function computeSpecialBits(profile: UiProfile): number {
+  const UI_CONTROLLED_MASK =
+    0x0000_0001 | // LX_FLIP
+    0x0000_0002 | // LY_FLIP
+    0x0000_0004 | // RX_FLIP
+    0x0000_0008 | // RY_FLIP
+    0x0000_0010 | // STICK_SWAP
+    0x0000_0080 | // TRIGGER_SWAP
+    0x0000_0100 | // DPAD_SWAP
+    0x0000_1000 | // ZERO_DEADZONE
+    0x0000_8000;  // VIBRATION
+
+  let bits = profile.specialBits & ~UI_CONTROLLED_MASK;
+  if (profile.sticks.invertLX) bits |= 0x0000_0001;
+  if (profile.sticks.invertLY) bits |= 0x0000_0002;
+  if (profile.sticks.invertRX) bits |= 0x0000_0004;
+  if (profile.sticks.invertRY) bits |= 0x0000_0008;
+  if (profile.sticks.swapSticks) bits |= 0x0000_0010;
+  if (profile.triggers.swapLR) bits |= 0x0000_0080;
+  if (profile.sticks.swapDpadStick) bits |= 0x0000_0100;
+  if (profile.sticks.zeroDeadzone) bits |= 0x0000_1000;
+  if (profile.rumble.enabled) bits |= 0x0000_8000;
+  return bits >>> 0;
+}
+
+export type ConfigWriteSection = "all" | "name" | "buttons" | "sticks" | "triggers" | "rumble" | "led";
+
+/** `UiProfile` の変更から `ble_write_config` 用の `ConfigWriteRequestDto` を構築する。 */
+export function buildConfigWriteRequest(
+  slotIndex: number,
+  profile: UiProfile,
+  savedProfile: UiProfile | undefined,
+  section: ConfigWriteSection = "all",
+): ConfigWriteRequestDto {
+  const req: ConfigWriteRequestDto = { slot: slotIndex };
+
+  if (section === "all" || section === "name") {
+    if (!savedProfile || profile.name !== savedProfile.name) {
+      req.profileName = profile.name;
+    }
+  }
+
+  if (section === "all" || section === "buttons") {
+    const buttonMappings = WIRE_BUTTON_ORDER.flatMap((btnId, wireIndex) => {
+      const nextRole = profile.buttons[btnId];
+      if (nextRole === undefined) return [];
+      if (savedProfile && savedProfile.buttons[btnId] === nextRole) return [];
+      return [{ index: wireIndex, targetBits: uiRoleToTargetBits(nextRole) }];
+    });
+    if (buttonMappings.length > 0) {
+      req.buttonMappings = buttonMappings;
+    }
+  }
+
+  if (section === "all" || section === "sticks") {
+    req.sticks = {
+      leftStart: profile.sticks.leftStart,
+      leftEnd: profile.sticks.leftEnd,
+      rightStart: profile.sticks.rightStart,
+      rightEnd: profile.sticks.rightEnd,
+    };
+    req.specialBits = computeSpecialBits(profile);
+  }
+
+  if (section === "all" || section === "triggers") {
+    req.triggers = {
+      leftStart: profile.triggers.leftStart,
+      leftEnd: profile.triggers.leftEnd,
+      rightStart: profile.triggers.rightStart,
+      rightEnd: profile.triggers.rightEnd,
+    };
+    req.specialBits = computeSpecialBits(profile);
+  }
+
+  if (section === "all" || section === "rumble") {
+    req.rumble = {
+      enabled: profile.rumble.enabled,
+      leftLevel: profile.rumble.left,
+      rightLevel: profile.rumble.right,
+    };
+    req.specialBits = computeSpecialBits(profile);
+  }
+
+  if (section === "all" || section === "led") {
+    req.led = {
+      category: profile.led.category,
+      defaultPreset: profile.led.defaultPreset,
+      colorHex: profile.led.color,
+      bgColorHex: profile.led.bgColor,
+      speed: profile.led.speed,
+      colorsHex: [...profile.led.colors24],
+    };
+  }
+
+  return req;
+}
+
+/** `MacroStepDto` 一覧を UI 用 `UiMacroStep` 一覧へ変換する。 */
+export function macroStepDtosToUi(steps: readonly MacroStepDto[]): UiMacroStep[] {
+  return steps.map((s) => ({
+    ms: s.msTimes,
+    keys: [...s.keyNames],
+    lx: s.leftX,
+    ly: s.leftY,
+    rx: s.rightX,
+    ry: s.rightY,
+    lt: s.ltValue,
+    rt: s.rtValue,
+  }));
+}
+
+/** `UiMacro` を `ble_write_macro` 用 `MacroWriteRequestDto` へ変換する。 */
+export function uiMacroToWriteRequest(
+  slotIndex: number,
+  macroIndex: number,
+  macro: UiMacro,
+): MacroWriteRequestDto {
+  return {
+    slot: slotIndex,
+    index: macroIndex,
+    name: macro.name,
+    triggerBits: uiRoleToTargetBits(macro.trigger),
+    cyclesNum: macro.cycles,
+    intervalMs: macro.intervalMs,
+    steps: macro.steps.map((s) => ({
+      msTimes: s.ms,
+      keyNames: [...s.keys],
+      leftX: s.lx,
+      leftY: s.ly,
+      rightX: s.rx,
+      rightY: s.ry,
+      ltValue: s.lt,
+      rtValue: s.rt,
+    })),
+  };
+}
+
+/** `UiMacro` を `macro_export_format` 用 `MacroExportRequestDto` へ変換する。 */
+export function uiMacroToExportRequest(
+  format: "json" | "toml",
+  macro: UiMacro,
+): MacroExportRequestDto {
+  return {
+    format,
+    name: macro.name,
+    triggerBits: uiRoleToTargetBits(macro.trigger),
+    cyclesNum: macro.cycles,
+    intervalMs: macro.intervalMs,
+    steps: macro.steps.map((s) => ({
+      msTimes: s.ms,
+      keyNames: [...s.keys],
+      leftX: s.lx,
+      leftY: s.ly,
+      rightX: s.rx,
+      rightY: s.ry,
+      ltValue: s.lt,
+      rtValue: s.rt,
+    })),
+  };
 }

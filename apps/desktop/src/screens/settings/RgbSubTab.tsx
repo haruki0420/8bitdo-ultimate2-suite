@@ -10,9 +10,17 @@ import {
 export function RgbSubTab({
   profile,
   onUpdateLed,
+  onWrite,
+  writing = false,
+  writeDisabled = false,
+  writeDisabledReason,
 }: {
   profile: UiProfile;
   onUpdateLed: (next: UiLedConfig) => void;
+  onWrite?: () => void;
+  writing?: boolean;
+  writeDisabled?: boolean;
+  writeDisabledReason?: string;
 }) {
   const l = profile.led;
   const eff = effectiveProfileLed(profile);
@@ -163,7 +171,7 @@ export function RgbSubTab({
                 RGB Effect プリセット (cmd=0x0040)
               </div>
               <div className="mt-0.5 text-meta text-on-surface-variant">
-                2768 B を書き換えずに即時切替します（P3 以降で実機送信に対応）。
+                設定ブロックへ書き込み、プリセットやカスタム色を反映します。
               </div>
             </div>
 
@@ -299,9 +307,22 @@ export function RgbSubTab({
         </>
       )}
 
-      <p className="px-1 text-micro text-on-surface-variant">
-        0x600F 公式 RGB タブ準拠（独立した明るさ調整スライダは非搭載、色は 0xAARRGGBB で表現されます）。
-      </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="px-1 text-micro text-on-surface-variant">
+          0x600F 公式 RGB タブ準拠（独立した明るさ調整スライダは非搭載、色は 0xAARRGGBB で表現されます）。
+        </p>
+        {onWrite && (
+          <Button
+            size="sm"
+            loading={writing}
+            disabled={writeDisabled}
+            disabledReason={writeDisabledReason}
+            onClick={onWrite}
+          >
+            LED 設定を書き込む
+          </Button>
+        )}
+      </div>
     </div>
   );
 }

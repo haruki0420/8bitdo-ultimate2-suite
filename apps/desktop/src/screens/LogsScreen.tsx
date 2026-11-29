@@ -49,7 +49,7 @@ export function LogsScreen({ transport, logs }: LogsScreenProps) {
         <div>
           <h1 className="text-display font-normal tracking-display text-on-surface">ログ</h1>
           <p className="mt-1 text-body text-on-surface-variant">
-            BLE 接続・読み出し履歴、トランスポート別フレーミング仕様、および 2026-11-29 確定 USB OTA 手順の参照画面です。
+            BLE 接続・読み出し履歴、トランスポート別フレーミング仕様、および 2026-11-29 確定 USB ファームウェア更新手順の参照画面です。
           </p>
         </div>
         <div className="flex gap-1.5">
@@ -110,25 +110,25 @@ export function LogsScreen({ transport, logs }: LogsScreenProps) {
             </dd>
           </div>
           <div className="rounded-lg bg-surface-low px-3.5 py-2.5">
-            <dt className="font-mono text-micro text-on-surface-variant">Boot / OTA 制限</dt>
+            <dt className="font-mono text-micro text-on-surface-variant">Boot / ファームウェア更新制限</dt>
             <dd className="mt-0.5 font-mono text-on-surface">{txMeta.bootFraming}</dd>
           </div>
         </dl>
       </section>
 
-      {/* 2026-11-29 Windows v2.00->v2.01 USB 2-Section OTA 参照 */}
+      {/* 2026-11-29 Windows v2.00->v2.01 USB 2-Section ファームウェア更新参照 */}
       <section className="space-y-4 rounded-xl border border-surface-highest bg-surface-lowest p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-heading font-medium text-on-surface">
-            USB 有線限定 2 セクション OTA シーケンス（P3c 実装予定）
+            USB 有線限定 2 セクション ファームウェア更新シーケンス（参照）
           </h2>
           <span className="rounded-xs bg-warning-container px-2.5 py-0.5 font-mono text-micro font-semibold text-on-warning-container">
             参照用（実送信なし）
           </span>
         </div>
 
-        <Banner tone="warning" title="BLE / 2.4G からの OTA は不可（USB 有線限定）">
-          2026-11-29 の Windows 実機 USBPcap 解析で、公式ソフトは USB 有線直結（057E:2009 → 2DC8:600F 再列挙）時のみ 2 セクション OTA（Section 1 0x600F ＋ Section 0 0x6010）を実行することが確定しています。
+        <Banner tone="warning" title="BLE / 2.4G からのファームウェア更新は不可（USB 有線限定）">
+          2026-11-29 の Windows 実機 USBPcap 解析で、公式ソフトは USB 有線直結（057E:2009 → 2DC8:600F 再列挙）時のみ 2 セクション ファームウェア更新（Section 1 0x600F ＋ Section 0 0x6010）を実行することが確定しています。
         </Banner>
 
         <ol className="space-y-2.5">

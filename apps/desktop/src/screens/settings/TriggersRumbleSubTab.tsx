@@ -4,9 +4,17 @@ import type { UiProfile } from "../../data/controller";
 export function TriggersSubTab({
   profile,
   onUpdateTriggers,
+  onWrite,
+  writing = false,
+  writeDisabled = false,
+  writeDisabledReason,
 }: {
   profile: UiProfile;
   onUpdateTriggers: (next: UiProfile["triggers"]) => void;
+  onWrite?: () => void;
+  writing?: boolean;
+  writeDisabled?: boolean;
+  writeDisabledReason?: string;
 }) {
   const tr = profile.triggers;
 
@@ -145,13 +153,24 @@ export function TriggersSubTab({
         {renderCard("right", tr.swapLR ? "R2 トリガー（L2 出力中）" : "R2 トリガー", tr.rightStart, tr.rightEnd)}
       </div>
 
-      <div className="rounded-xl border border-surface-highest bg-surface-lowest px-5 py-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-highest bg-surface-lowest px-5 py-3.5">
         <Switch
           id="trig-swap-lr"
           label="左右トリガー入替 (SpecialRecord bit 7: Swap L2/R2)"
           checked={tr.swapLR}
           onCheckedChange={(checked) => onUpdateTriggers({ ...tr, swapLR: checked })}
         />
+        {onWrite && (
+          <Button
+            size="sm"
+            loading={writing}
+            disabled={writeDisabled}
+            disabledReason={writeDisabledReason}
+            onClick={onWrite}
+          >
+            トリガー設定を書き込む
+          </Button>
+        )}
       </div>
     </div>
   );
@@ -160,9 +179,17 @@ export function TriggersSubTab({
 export function RumbleSubTab({
   profile,
   onUpdateRumble,
+  onWrite,
+  writing = false,
+  writeDisabled = false,
+  writeDisabledReason,
 }: {
   profile: UiProfile;
   onUpdateRumble: (next: UiProfile["rumble"]) => void;
+  onWrite?: () => void;
+  writing?: boolean;
+  writeDisabled?: boolean;
+  writeDisabledReason?: string;
 }) {
   const renderMotor = (side: "left" | "right", label: string, level: number) => (
     <div className="space-y-4 rounded-xl border border-surface-highest bg-surface-lowest p-5">
@@ -195,13 +222,24 @@ export function RumbleSubTab({
 
   return (
     <div className="mx-auto max-w-3xl space-y-4">
-      <div className="rounded-xl border border-surface-highest bg-surface-lowest px-5 py-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-highest bg-surface-lowest px-5 py-3.5">
         <Switch
           id="rumble-enabled"
           label="本体振動"
           checked={profile.rumble.enabled}
           onCheckedChange={(checked) => onUpdateRumble({ ...profile.rumble, enabled: checked })}
         />
+        {onWrite && (
+          <Button
+            size="sm"
+            loading={writing}
+            disabled={writeDisabled}
+            disabledReason={writeDisabledReason}
+            onClick={onWrite}
+          >
+            振動設定を書き込む
+          </Button>
+        )}
       </div>
       <div
         className={`grid grid-cols-1 gap-4 md:grid-cols-2 ${

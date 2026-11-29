@@ -40,6 +40,23 @@ export function CurrentValuesScreen({
     );
   }
 
+  if (!isDemoPreview && connected && deviceState === null) {
+    return (
+      <div className="space-y-6">
+        <h1 className="text-display font-normal tracking-display text-on-surface">現在値</h1>
+        <EmptyState
+          message="コントローラの設定データをまだ読み込めていません。"
+          instruction="接続中のコントローラから 2768 バイトの設定を読み込んでください。"
+          action={
+            <Button onClick={onReadState} loading={readingState}>
+              現在値を読み込む
+            </Button>
+          }
+        />
+      </div>
+    );
+  }
+
   const slot = profiles[activeSlotIndex] ?? profiles[0];
   const dtoSlot = deviceState?.slots[activeSlotIndex];
   const slotFlagsHex = deviceState?.config.slotFlagsHex ?? profiles.map((p) => p.slotFlag);

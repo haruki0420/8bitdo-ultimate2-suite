@@ -4,15 +4,40 @@ import { VOCAB } from "../design/tokens";
 export interface SafetyRailProps {
   previewChangesCount: number;
   connected: boolean;
+  isDemoPreview: boolean;
   crcValid: boolean | null;
+  writing: boolean;
+  recording: boolean;
+  backupsCount: number;
+  onWriteActiveProfile: () => void;
 }
 
 /**
  * 右レールの常設カード「書き込み前の確認」。
- * P2 段階では読み取り専用のため、ローカル編集プレビューの差分件数のみ表示し、
- * 実機への送信は P3〜P5 で有効化する。
+ * 毎回の確認ダイアログと直前 TOCTOU 再読込を排し、軽量な保護（二重送信防止・
+ * 記録中ロック・セッション初回自動バックアップ・読み戻し検証）を表示する。
  */
-export function SafetyRail({ previewChangesCount, connected, crcValid }: SafetyRailProps) {
+export function SafetyRail({
+  previewChangesCount,
+  connected,
+  isDemoPreview,
+  crcValid,
+  writing,
+  recording,
+  backupsCount,
+  onWriteActiveProfile,
+}: SafetyRailProps) {
+  const canWrite = connected && !isDemoPreview && previewChangesCount > 0 && !recording && !writing;
+  const disabledReason = !connected
+    ? "先にコントローラへ接続してください。"
+    : isDemoPreview
+      ? "デモプレビューでは実機送信を行いません。"
+      : recording
+        ? "記録中は書き込めません。先に「記録を停止」を押してください。"
+        : previewChangesCount === 0
+          ? "まだ変更はありません。"
+          : undefined;
+
   return (
     <section
       aria-labelledby="safety-rail-title"
@@ -29,7 +54,7 @@ export function SafetyRail({ previewChangesCount, connected, crcValid }: SafetyR
 
       <p className="text-body text-on-surface-variant">
         {previewChangesCount > 0
-          ? `プレビュー変更が ${previewChangesCount} 件あります（実機へは未送信）。`
+          ? `未反映の変更が ${previewChangesCount} 件あります。`
           : "まだ変更はありません。"}
       </p>
 
@@ -48,21 +73,35 @@ export function SafetyRail({ previewChangesCount, connected, crcValid }: SafetyR
             </span>
           </div>
         )}
+        <div className="mt-1 flex items-center justify-between gap-2">
+          <span>マクロ記録</span>
+          <span className="font-mono font-semibold text-on-surface">
+            {recording ? "記録中（書込ロック）" : "待機"}
+          </span>
+        </div>
+        <div className="mt-1 flex items-center justify-between gap-2">
+          <span>自動バックアップ</span>
+          <span className="font-mono font-semibold text-on-surface">
+            {backupsCount > 0 ? `${backupsCount} 世代保存済み` : "初回書込前に自動保存"}
+          </span>
+        </div>
       </div>
 
       <p className="mt-4 font-mono text-micro font-semibold tracking-meta text-on-surface-variant uppercase">
         {VOCAB.nextAction}
       </p>
       <ul className="mt-2 list-disc space-y-1 pl-4 text-meta text-on-surface-variant">
-        <li>現在は P2 読み取り専用フェーズです。</li>
-        <li>書き込み前のバックアップと読み戻し検証は P3〜P5 で有効化します。</li>
+        <li>初回書き込み前に 1 回だけ自動でバックアップを保存します。</li>
+        <li>書き込み後はコントローラから読み戻し検証を行います。</li>
       </ul>
 
       <div className="mt-5">
         <Button
-          variant="secondary"
-          disabled
-          disabledReason="書き込みは P3〜P5 で追加します（現在は読み取り専用）。"
+          variant="primary"
+          loading={writing}
+          disabled={!canWrite}
+          disabledReason={disabledReason}
+          onClick={onWriteActiveProfile}
         >
           実機に書き込む
         </Button>

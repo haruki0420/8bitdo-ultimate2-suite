@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  buildConfigWriteRequest,
+  computeSpecialBits,
   countProfileChanges,
   decodeMacroShareCode,
   encodeMacroShareCode,
   getSlotFlagMeta,
   serializeMacroToml,
   slotSummaryToUiProfile,
+  uiMacroToExportRequest,
+  uiMacroToWriteRequest,
 } from "./controller";
 import { createDemoProfiles } from "./demo-state";
 import type { SlotSummaryDto } from "../lib/connection";
@@ -167,5 +171,32 @@ describe("controller helpers", () => {
     expect(converted.rumble.left).toBe(4);
     expect(converted.macros[0].trigger).toBe("PL");
     expect(converted.macros[0].steps[0].ms).toBe(30);
+    expect(converted.macros[0].maxStepsFromDevice).toBe(1);
+  });
+
+  it("buildConfigWriteRequest と uiMacroToWriteRequest が変更分とビットマスクを正しく組み立てる", () => {
+    const [p1] = createDemoProfiles();
+    const edited = structuredClone(p1);
+    edited.name = "新プロファイル";
+    edited.buttons.A = "X";
+    edited.sticks.invertLX = true;
+    edited.triggers.swapLR = true;
+    edited.rumble.enabled = true;
+
+    const req = buildConfigWriteRequest(0, edited, p1, "all");
+    expect(req.slot).toBe(0);
+    expect(req.profileName).toBe("新プロファイル");
+    expect(req.buttonMappings).toEqual([{ index: 0, targetBits: 0x0000_0010 }]);
+    expect(req.specialBits).toBe(computeSpecialBits(edited));
+    expect((req.specialBits ?? 0) & 0x0000_0081).toBe(0x0000_0081);
+
+    const macroReq = uiMacroToWriteRequest(0, 0, edited.macros[0]!);
+    expect(macroReq.slot).toBe(0);
+    expect(macroReq.index).toBe(0);
+    expect(macroReq.triggerBits).toBe(0x0200_0000); // PL = P1
+
+    const exportReq = uiMacroToExportRequest("toml", edited.macros[0]!);
+    expect(exportReq.format).toBe("toml");
+    expect(exportReq.steps.length).toBe(edited.macros[0]!.steps.length);
   });
 });

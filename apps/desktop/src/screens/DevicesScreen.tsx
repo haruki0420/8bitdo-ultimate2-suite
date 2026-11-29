@@ -1,13 +1,17 @@
+import { useState } from "react";
+
 import {
   Banner,
   BluetoothIcon,
   Button,
+  Dialog,
   EmptyState,
   Table,
   UsbIcon,
 } from "../components";
 import { TRANSPORT_META } from "../data/controller";
 import type {
+  BackupEntryDto,
   BleScanDevice,
   ConnectionInfo,
   DeviceStateDto,
@@ -30,10 +34,17 @@ export interface DevicesScreenProps {
   actionError: string | null;
   deviceState: DeviceStateDto | null;
   batteryRaw: number | null;
+  backups?: BackupEntryDto[];
+  loadingBackups?: boolean;
+  restoringBackupId?: string | null;
+  writing?: boolean;
+  recording?: boolean;
   onScan: () => void;
   onConnect: (address: string) => void;
   onDisconnect: () => void;
   onReadState: () => void;
+  onRefreshBackups?: () => void;
+  onRestoreBackup?: (backupId: string) => void;
 }
 
 export function DevicesScreen({
@@ -50,11 +61,19 @@ export function DevicesScreen({
   actionError,
   deviceState,
   batteryRaw,
+  backups = [],
+  loadingBackups = false,
+  restoringBackupId = null,
+  writing = false,
+  recording = false,
   onScan,
   onConnect,
   onDisconnect,
   onReadState,
+  onRefreshBackups,
+  onRestoreBackup,
 }: DevicesScreenProps) {
+  const [confirmRestore, setConfirmRestore] = useState<BackupEntryDto | null>(null);
   const isPreview = ipcError !== null;
   const txMeta = TRANSPORT_META[transport];
 
@@ -150,7 +169,7 @@ export function DevicesScreen({
                 デモプレビュー切替（Tauri 外専用）
               </h2>
               <p className="mt-0.5 text-meta text-on-surface-variant">
-                2026-11-29 仕様の BLE / USB 有線（バッテリー非表示・USB 限定 OTA）/ 2.4G ドングル表示を確認できます。
+                2026-11-29 仕様の BLE / USB 有線（バッテリー非表示・USB 限定ファームウェア更新）/ 2.4G ドングル表示を確認できます。
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -303,7 +322,7 @@ export function DevicesScreen({
         </p>
       </section>
 
-      {/* 2026-11-29 仕様準拠: BLE / USB / 2.4G と USB 限定 2 セクション OTA 案内 */}
+      {/* 2026-11-29 仕様準拠: BLE / USB / 2.4G と USB 限定 2 セクション ファームウェア更新案内 */}
       <section aria-labelledby="transport-spec-title" className="space-y-3">
         <h2 id="transport-spec-title" className="text-subheading font-medium text-on-surface">
           接続方式とファームウェア更新の方針（2026-11-29 仕様）
@@ -338,7 +357,7 @@ export function DevicesScreen({
                 </p>
                 <p className="mt-1 text-meta text-on-surface-variant">
                   {meta.otaAllowed
-                    ? "ファームウェア更新（2 セクション .dat）は P3c / Phase 4 で USB 直結のみ対応予定です。"
+                    ? "ファームウェア更新（2 セクション .dat）は USB 直結のみ対応予定です。"
                     : "BLE / 2.4G 経由のファームウェア更新は不可です（USB 直結限定）。"}
                 </p>
               </div>
@@ -346,6 +365,105 @@ export function DevicesScreen({
           })}
         </div>
       </section>
+
+      {!isPreview && connection !== null && (
+        <section aria-labelledby="auto-backups-title" className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 id="auto-backups-title" className="text-subheading font-medium text-on-surface">
+                自動バックアップと復元
+              </h2>
+              <p className="mt-0.5 text-meta text-on-surface-variant">
+                接続後の初回書き込み前に 1 回だけ自動で保存されたバックアップ（直近 10 世代）から復元できます。
+              </p>
+            </div>
+            {onRefreshBackups && (
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={loadingBackups}
+                onClick={onRefreshBackups}
+              >
+                一覧を更新
+              </Button>
+            )}
+          </div>
+
+          <Table
+            ariaLabel="自動バックアップ一覧"
+            loading={loadingBackups}
+            columns={[
+              { key: "id", label: "バックアップ ID", mono: true },
+              { key: "summary", label: "内容" },
+              { key: "size", label: "サイズ", mono: true, align: "end" },
+              { key: "action", label: "操作", align: "end" },
+            ]}
+            rows={backups.map((entry) => ({
+              key: entry.backupId,
+              cells: {
+                id: entry.backupId,
+                summary: entry.summary,
+                size: `${entry.sizeBytes} バイト`,
+                action: (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={restoringBackupId === entry.backupId}
+                    disabled={
+                      !onRestoreBackup ||
+                      recording ||
+                      writing ||
+                      restoringBackupId !== null
+                    }
+                    onClick={() => setConfirmRestore(entry)}
+                  >
+                    復元する
+                  </Button>
+                ),
+              },
+            }))}
+            empty={<span>まだ自動バックアップはありません（初回書き込み時に自動作成されます）。</span>}
+          />
+        </section>
+      )}
+
+      <Dialog
+        open={confirmRestore !== null}
+        title="バックアップから復元"
+        subtitle={confirmRestore ? `対象: ${confirmRestore.backupId}` : undefined}
+        onClose={() => setConfirmRestore(null)}
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setConfirmRestore(null)}>
+              キャンセル
+            </Button>
+            <Button
+              variant="danger"
+              loading={restoringBackupId !== null}
+              onClick={() => {
+                if (confirmRestore && onRestoreBackup) {
+                  const id = confirmRestore.backupId;
+                  setConfirmRestore(null);
+                  onRestoreBackup(id);
+                }
+              }}
+            >
+              復元を実行
+            </Button>
+          </div>
+        }
+      >
+        {confirmRestore !== null && (
+          <div className="space-y-2 text-body">
+            <p>
+              バックアップ <strong>{confirmRestore.backupId}</strong>（{confirmRestore.summary}）をコントローラへ書き込み、設定を復元します。
+            </p>
+            <p className="text-meta text-on-surface-variant">
+              現在の設定が未保存の場合は、このセッションで初回書き込みがまだなら事前に自動バックアップが保存されます。
+            </p>
+          </div>
+        )}
+      </Dialog>
     </div>
   );
 }

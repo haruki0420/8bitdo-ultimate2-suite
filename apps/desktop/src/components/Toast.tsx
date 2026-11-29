@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { cn } from "../lib/cn";
 import { CloseIcon } from "./icons";
@@ -22,14 +22,16 @@ const TONE_LABEL: Record<ToastTone, string> = {
 export function Toast({ tone, title, meta, onClose, duration }: ToastProps) {
   const [paused, setPaused] = useState(false);
   const lifetime = duration ?? (tone === "danger" ? 8000 : 4000);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (paused) {
       return;
     }
-    const timer = window.setTimeout(onClose, lifetime);
+    const timer = window.setTimeout(() => onCloseRef.current(), lifetime);
     return () => window.clearTimeout(timer);
-  }, [paused, lifetime, onClose]);
+  }, [paused, lifetime, title, meta, tone]);
 
   const isDanger = tone === "danger";
 

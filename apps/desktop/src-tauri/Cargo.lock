@@ -866,6 +866,9 @@ dependencies = [
 [[package]]
 name = "eightbitdo-protocol"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "either"
@@ -2474,9 +2477,11 @@ dependencies = [
  "eightbitdo-core",
  "eightbitdo-protocol",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tokio",
+ "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]

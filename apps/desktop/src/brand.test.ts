@@ -38,8 +38,8 @@ describe("アプリ名の三重管理", () => {
     expect(CONF.app.windows[0]?.title).toBe(CONF.productName);
   });
 
-  it("上部バーは読み取り専用であることを示し、未実装の能力を名乗らない", () => {
-    expect(TOP_BAR).toContain("開発版（読み取り専用）");
-    expect(TOP_BAR).not.toMatch(/>\s*書き込み対応版\s*</);
+  it("上部バーは書き込み対応版（VOCAB.writeCapable）を示す", () => {
+    expect(TOP_BAR).toContain("VOCAB.writeCapable");
+    expect(TOP_BAR).not.toContain("開発版（読み取り専用）");
   });
 });
