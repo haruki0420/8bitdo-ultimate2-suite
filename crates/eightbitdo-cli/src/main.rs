@@ -9560,7 +9560,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         assert!(!keepalive.state.degraded.load(Ordering::SeqCst));
-        assert_eq!(keepalive.state.consecutive_failures.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            keepalive.state.consecutive_failures.load(Ordering::SeqCst),
+            0
+        );
         assert!(keepalive.state.last_error().is_none());
         assert!(transport.send_calls.load(Ordering::SeqCst) >= 6);
 
@@ -9590,7 +9593,10 @@ mod tests {
         .expect("keepalive must stop once max_consecutive_busy is reached");
 
         assert!(keepalive.state.degraded.load(Ordering::SeqCst));
-        assert_eq!(keepalive.state.consecutive_failures.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            keepalive.state.consecutive_failures.load(Ordering::SeqCst),
+            0
+        );
         assert_eq!(transport.send_calls.load(Ordering::SeqCst), 5);
         assert!(keepalive
             .state
