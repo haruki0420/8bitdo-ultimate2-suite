@@ -5296,10 +5296,18 @@ const KEEPALIVE_INPUT_WAIT: Duration = Duration::from_millis(1);
 /// bounds a backlog so one tick cannot hold the operation lock indefinitely.
 const SESSION_KEEPALIVE_MAX_DRAIN: u64 = 4;
 
+/// Returns `true` for transient BlueZ `In Progress` errors that can recover
+/// after a short backoff without dropping the session.
+fn is_transient_ble_busy(error: &Error) -> bool {
+    matches!(error, Error::Ble(msg) if msg.to_ascii_lowercase().contains("in progress"))
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SessionKeepaliveConfig {
     interval: Duration,
     max_consecutive_failures: u32,
+    max_consecutive_busy: u32,
+    busy_backoff: Duration,
 }
 
 impl SessionKeepaliveConfig {
@@ -5307,6 +5315,8 @@ impl SessionKeepaliveConfig {
         Self {
             interval,
             max_consecutive_failures: 3,
+            max_consecutive_busy: 15,
+            busy_backoff: Duration::from_millis(100),
         }
     }
 }
@@ -5884,6 +5894,7 @@ async fn session_keepalive_task<T: Transport>(
 ) {
     let mut ticker = tokio::time::interval(config.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut consecutive_busy: u32 = 0;
 
     loop {
         tokio::select! {
@@ -5921,17 +5932,37 @@ async fn session_keepalive_task<T: Transport>(
             Ok::<u64, Error>(drained)
         }
         .await;
+        // Release the session lock before any backoff sleep so REPL commands
+        // and monitor transitions are not stalled behind a busy retry.
+        drop(guard);
 
         match result {
             Ok(drained) => {
                 state.received.fetch_add(drained, Ordering::SeqCst);
                 state.consecutive_failures.store(0, Ordering::SeqCst);
+                consecutive_busy = 0;
                 *state
                     .last_error
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             }
+            Err(error) if is_transient_ble_busy(&error) => {
+                state.record_error(&error);
+                consecutive_busy += 1;
+                if consecutive_busy >= config.max_consecutive_busy {
+                    state.degraded.store(true, Ordering::SeqCst);
+                    token.cancel();
+                    state.stopped_notify.notify_one();
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => break,
+                    _ = tokio::time::sleep(config.busy_backoff) => {}
+                }
+            }
             Err(error) => {
+                consecutive_busy = 0;
                 state.record_error(&error);
                 let failures = state.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
                 if failures >= config.max_consecutive_failures
@@ -6151,15 +6182,11 @@ where
             _ = tokio::time::sleep_until(next_send) => {}
         }
 
-        tokio::select! {
-            biased;
-            _ = stop.notified() => return Ok(MonitorPollOutcome::Stopped),
-            _ = ctrl_c.as_mut() => return Ok(MonitorPollOutcome::Quit),
-            result = session.request_input() => {
-                result?;
-                stats.sent.fetch_add(1, Ordering::SeqCst);
-            }
-        }
+        // Never race an in-flight GATT write against `stop`/`ctrl_c`:
+        // dropping BlueZ's `WriteValue` future mid-flight leaves the stack
+        // reporting `In Progress` on subsequent keepalive ticks.
+        session.request_input().await?;
+        stats.sent.fetch_add(1, Ordering::SeqCst);
         next_send = tokio::time::Instant::now() + interval;
 
         let wait = next_send
@@ -9421,6 +9448,7 @@ mod tests {
         let config = SessionKeepaliveConfig {
             interval: Duration::from_millis(1),
             max_consecutive_failures: 1,
+            ..SessionKeepaliveConfig::with_interval(Duration::from_millis(1))
         };
         let keepalive = start_session_keepalive_with_config(Arc::clone(&session), config, true)
             .await
@@ -9438,6 +9466,280 @@ mod tests {
 
         shutdown_session(&session, keepalive).await;
         assert!(transport.is_disconnected());
+    }
+
+    #[test]
+    fn is_transient_ble_busy_matches_in_progress_case_insensitively() {
+        assert!(is_transient_ble_busy(&Error::Ble(
+            "In Progress".to_string()
+        )));
+        assert!(is_transient_ble_busy(&Error::Ble(
+            "in progress".to_string()
+        )));
+        assert!(is_transient_ble_busy(&Error::Ble(
+            "org.bluez.Error.InProgress: Operation already IN PROGRESS".to_string()
+        )));
+        assert!(!is_transient_ble_busy(&Error::Ble(
+            "Not connected".to_string()
+        )));
+        assert!(!is_transient_ble_busy(&Error::Disconnected));
+        assert!(!is_transient_ble_busy(&Error::Transport(
+            "In Progress".to_string()
+        )));
+
+        let defaults = SessionKeepaliveConfig::with_interval(Duration::from_millis(20));
+        assert_eq!(defaults.max_consecutive_failures, 3);
+        assert_eq!(defaults.max_consecutive_busy, 15);
+        assert_eq!(defaults.busy_backoff, Duration::from_millis(100));
+    }
+
+    #[derive(Clone)]
+    struct BusySequenceTransport {
+        busy_errors_remaining: Arc<Mutex<u32>>,
+        send_calls: Arc<AtomicU32>,
+        disconnected: Arc<AtomicBool>,
+    }
+
+    impl BusySequenceTransport {
+        fn new(busy_errors: u32) -> Self {
+            Self {
+                busy_errors_remaining: Arc::new(Mutex::new(busy_errors)),
+                send_calls: Arc::new(AtomicU32::new(0)),
+                disconnected: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Transport for BusySequenceTransport {
+        async fn send(&self, _data: &[u8]) -> Result<(), Error> {
+            self.send_calls.fetch_add(1, Ordering::SeqCst);
+            let mut remaining = self.busy_errors_remaining.lock().unwrap();
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Err(Error::Ble("BLE error: In Progress".to_string()));
+            }
+            Ok(())
+        }
+
+        async fn recv(&self) -> Result<Vec<u8>, Error> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Err(Error::Disconnected)
+        }
+
+        fn mtu(&self) -> u16 {
+            64
+        }
+
+        async fn disconnect(&self) -> Result<(), Error> {
+            self.disconnected.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn session_keepalive_tolerates_transient_ble_busy_and_recovers() {
+        let transport = BusySequenceTransport::new(4);
+        let session = Arc::new(AsyncMutex::new(Session::new(transport.clone())));
+        let config = SessionKeepaliveConfig {
+            interval: Duration::from_millis(1),
+            max_consecutive_failures: 3,
+            max_consecutive_busy: 5,
+            busy_backoff: Duration::from_millis(2),
+        };
+        let keepalive = start_session_keepalive_with_config(Arc::clone(&session), config, false)
+            .await
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while keepalive.state.sent.load(Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "keepalive did not recover after transient busy errors"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(!keepalive.state.degraded.load(Ordering::SeqCst));
+        assert_eq!(
+            keepalive.state.consecutive_failures.load(Ordering::SeqCst),
+            0
+        );
+        assert!(keepalive.state.last_error().is_none());
+        assert!(transport.send_calls.load(Ordering::SeqCst) >= 6);
+
+        shutdown_session(&session, keepalive).await;
+        assert!(transport.disconnected.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn session_keepalive_degrades_after_max_consecutive_busy() {
+        let transport = BusySequenceTransport::new(u32::MAX);
+        let session = Arc::new(AsyncMutex::new(Session::new(transport.clone())));
+        let config = SessionKeepaliveConfig {
+            interval: Duration::from_millis(1),
+            max_consecutive_failures: 3,
+            max_consecutive_busy: 5,
+            busy_backoff: Duration::from_millis(1),
+        };
+        let keepalive = start_session_keepalive_with_config(Arc::clone(&session), config, false)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_keepalive_stop(&keepalive.state),
+        )
+        .await
+        .expect("keepalive must stop once max_consecutive_busy is reached");
+
+        assert!(keepalive.state.degraded.load(Ordering::SeqCst));
+        assert_eq!(
+            keepalive.state.consecutive_failures.load(Ordering::SeqCst),
+            0
+        );
+        assert_eq!(transport.send_calls.load(Ordering::SeqCst), 5);
+        assert!(keepalive
+            .state
+            .last_error()
+            .is_some_and(|msg| msg.contains("In Progress")));
+        assert!(keepalive_degraded_error(&keepalive.state).is_some());
+
+        shutdown_session(&session, keepalive).await;
+        assert!(transport.disconnected.load(Ordering::SeqCst));
+    }
+
+    #[derive(Clone)]
+    struct InFlightWriteGuardTransport {
+        send_count: Arc<AtomicU32>,
+        in_flight_entered: Arc<AtomicBool>,
+        send_entered: Arc<Notify>,
+        first_write_released: Arc<AtomicBool>,
+        release_first_write: Arc<Notify>,
+        dropped_mid_write: Arc<AtomicBool>,
+    }
+
+    impl InFlightWriteGuardTransport {
+        fn new() -> Self {
+            Self {
+                send_count: Arc::new(AtomicU32::new(0)),
+                in_flight_entered: Arc::new(AtomicBool::new(false)),
+                send_entered: Arc::new(Notify::new()),
+                first_write_released: Arc::new(AtomicBool::new(false)),
+                release_first_write: Arc::new(Notify::new()),
+                dropped_mid_write: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Transport for InFlightWriteGuardTransport {
+        async fn send(&self, _data: &[u8]) -> Result<(), Error> {
+            struct DropGuard {
+                completed: bool,
+                dropped_mid_write: Arc<AtomicBool>,
+            }
+            impl Drop for DropGuard {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        self.dropped_mid_write.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+
+            let call = self.send_count.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                let mut guard = DropGuard {
+                    completed: false,
+                    dropped_mid_write: Arc::clone(&self.dropped_mid_write),
+                };
+                self.in_flight_entered.store(true, Ordering::SeqCst);
+                self.send_entered.notify_waiters();
+                while !self.first_write_released.load(Ordering::SeqCst) {
+                    let notified = self.release_first_write.notified();
+                    if self.first_write_released.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    notified.await;
+                }
+                guard.completed = true;
+                return Ok(());
+            }
+            if self.dropped_mid_write.load(Ordering::SeqCst) {
+                return Err(Error::Ble("BLE error: In Progress".to_string()));
+            }
+            Ok(())
+        }
+
+        async fn recv(&self) -> Result<Vec<u8>, Error> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Err(Error::Disconnected)
+        }
+
+        fn mtu(&self) -> u16 {
+            64
+        }
+
+        async fn disconnect(&self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn monitor_poll_completes_inflight_request_input_on_stop() {
+        let transport = InFlightWriteGuardTransport::new();
+        let session = Arc::new(Session::new(transport.clone()));
+        let stop = Arc::new(Notify::new());
+        let task_stats = Arc::new(MonitorStats::default());
+        let stats_for_assert = Arc::clone(&task_stats);
+
+        let task_session = Arc::clone(&session);
+        let task_stop = Arc::clone(&stop);
+        let task = tokio::spawn(async move {
+            let never = std::future::pending::<()>();
+            tokio::pin!(never);
+            monitor_poll(
+                &task_session,
+                Duration::from_millis(20),
+                None,
+                &task_stop,
+                &mut never,
+                &task_stats,
+            )
+            .await
+        });
+
+        while !transport.in_flight_entered.load(Ordering::SeqCst) {
+            let notified = transport.send_entered.notified();
+            if transport.in_flight_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+
+        stop.notify_one();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !task.is_finished(),
+            "monitor_poll must not abort or drop an in-flight request_input write"
+        );
+        assert!(!transport.dropped_mid_write.load(Ordering::SeqCst));
+
+        transport.first_write_released.store(true, Ordering::SeqCst);
+        transport.release_first_write.notify_waiters();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("monitor_poll must exit promptly once the write completes")
+            .expect("monitor_poll task must not panic")
+            .expect("monitor_poll must exit cleanly");
+        assert_eq!(outcome, MonitorPollOutcome::Stopped);
+        assert_eq!(stats_for_assert.sent(), 1);
+        assert!(!transport.dropped_mid_write.load(Ordering::SeqCst));
+
+        session
+            .request_input()
+            .await
+            .expect("follow-up request_input after monitor stop must not hit In Progress");
     }
 
     #[tokio::test]
@@ -10128,6 +10430,7 @@ mod tests {
             SessionKeepaliveConfig {
                 interval: Duration::from_millis(1),
                 max_consecutive_failures: 3,
+                ..SessionKeepaliveConfig::with_interval(Duration::from_millis(1))
             },
             false,
         )

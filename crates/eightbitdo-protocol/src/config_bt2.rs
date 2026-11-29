@@ -20,6 +20,13 @@ pub const CONFIG_SIZE: usize = 0x0AD0;
 /// Number of profile slots.
 pub const SLOT_COUNT: usize = 3;
 
+/// `slot_flags` / record flag marker for an active slot (`0x2020_0911`).
+pub const SLOT_FLAG_ACTIVE: u32 = 0x2020_0911;
+/// `slot_flags` / record flag value for a cleared or disabled slot (`0x0000_0000`).
+pub const SLOT_FLAG_CLEARED: u32 = 0x0000_0000;
+/// `slot_flags` / record flag value for an uninitialized / erased slot (`0xFFFF_FFFF`).
+pub const SLOT_FLAG_ERASED: u32 = 0xFFFF_FFFF;
+
 /// Offset of `slot_flags[3]`.
 pub const OFF_SLOT_FLAGS: usize = 0x000;
 /// Offset of the stored `ANSI_CRC_16_sh` value.
@@ -828,15 +835,17 @@ impl Bt2Config {
 
     /// Flag of one slot.
     ///
-    /// Firmware has been observed to store `0x20200911` / `0xFFFFFFFF`.
-    /// A non-zero value may mean valid, but the exact meaning is not
-    /// confirmed; see `docs/STRUCT_BT2_2768B.md`.
+    /// Observed hardware values include [`SLOT_FLAG_ACTIVE`],
+    /// [`SLOT_FLAG_CLEARED`], and [`SLOT_FLAG_ERASED`]. A non-zero value may
+    /// mean valid, though exact firmware semantics outside those constants
+    /// are treated as opaque; see `docs/STRUCT_BT2_2768B.md`.
     #[must_use]
     pub fn slot_flag(&self, slot: Slot) -> u32 {
         self.u32_at(OFF_SLOT_FLAGS + slot.index() * 4)
     }
 
-    /// Set a slot flag.
+    /// Set a slot flag (see [`SLOT_FLAG_ACTIVE`], [`SLOT_FLAG_CLEARED`],
+    /// [`SLOT_FLAG_ERASED`]).
     pub fn set_slot_flag(&mut self, slot: Slot, value: u32) {
         self.set_u32(OFF_SLOT_FLAGS + slot.index() * 4, value);
     }
@@ -1103,6 +1112,19 @@ impl Bt2Config {
             self.set_u32(record_offset + 0x2C, record.cycles_num);
             self.set_u32(record_offset + 0x30, record.interval_ms);
         }
+    }
+
+    /// Zero-clear the 52-byte `MacroFunPro3Record` for `(slot, macro_idx)`
+    /// without altering any other bytes in the 2768-byte configuration block.
+    ///
+    /// Callers must invoke [`Self::recompute_crc`] before writing the updated
+    /// buffer to the controller. Because Windows captures (`04d_macro_ops.pcapng`)
+    /// show both config-only macro clears and `0x0104` sector erasures in
+    /// different flows, callers should also issue a flash sector erase when
+    /// required by the host flow rather than assuming `0x0104` is unnecessary.
+    pub fn clear_macro(&mut self, slot: Slot, macro_idx: MacroIndex) {
+        let offset = macro_record_offset(slot, macro_idx);
+        self.raw[offset..offset + MACRO_RECORD_SIZE].fill(0);
     }
 
     // --- gyro / RGB -----------------------------------------------------
@@ -1765,5 +1787,49 @@ mod tests {
         assert_eq!(Slot::try_from(3), Err(Error::InvalidSlot(3)));
         assert_eq!(MacroIndex::try_from(3), Ok(MacroIndex::M4));
         assert_eq!(MacroIndex::try_from(4), Err(Error::InvalidMacroIndex(4)));
+    }
+
+    #[test]
+    fn slot_flag_constants_match_spec() {
+        assert_eq!(SLOT_FLAG_ACTIVE, 0x2020_0911);
+        assert_eq!(SLOT_FLAG_CLEARED, 0x0000_0000);
+        assert_eq!(SLOT_FLAG_ERASED, 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn clear_macro_zeroes_only_the_52_byte_record() {
+        let mut raw = [0u8; CONFIG_SIZE];
+        let mut state = 0xA5A5_5A5Au32;
+        for byte in &mut raw {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = (state as u8).max(1);
+        }
+        let original = Bt2Config::from_bytes(&raw).unwrap();
+        let mut config = original.clone();
+
+        config.clear_macro(Slot::S2, MacroIndex::M3);
+
+        let start = macro_record_offset(Slot::S2, MacroIndex::M3);
+        let end = start + MACRO_RECORD_SIZE;
+        assert_eq!(end - start, 52);
+        assert!(config.as_bytes()[start..end].iter().all(|&b| b == 0));
+
+        for (i, (&before, &after)) in original
+            .as_bytes()
+            .iter()
+            .zip(config.as_bytes())
+            .enumerate()
+        {
+            if (start..end).contains(&i) {
+                continue;
+            }
+            assert_eq!(before, after, "byte {i:#X} changed unexpectedly");
+        }
+        assert_eq!(
+            config.macro_record(Slot::S2, MacroIndex::M3),
+            MacroRecord::default()
+        );
     }
 }
