@@ -47,10 +47,7 @@ impl MacroRecorder {
 
     #[must_use]
     pub fn total_ms(&self) -> u32 {
-        self.steps
-            .iter()
-            .map(|step| u32::from(step.ms_times))
-            .sum()
+        self.steps.iter().map(|step| u32::from(step.ms_times)).sum()
     }
 
     /// Push one [`InputReport`] sampled at the 20 ms cadence.

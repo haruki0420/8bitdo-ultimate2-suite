@@ -133,11 +133,7 @@ fn is_in_progress_error(err: &CoreError) -> bool {
         || text.to_ascii_lowercase().contains("in progress")
 }
 
-async fn push_log_to(
-    logs: &Mutex<VecDeque<LogEntryDto>>,
-    level: &str,
-    message: impl Into<String>,
-) {
+async fn push_log_to(logs: &Mutex<VecDeque<LogEntryDto>>, level: &str, message: impl Into<String>) {
     let mut guard = logs.lock().await;
     if guard.len() >= MAX_LOGS {
         guard.pop_back();
@@ -610,7 +606,10 @@ pub async fn ble_scan(state: State<'_, AppState>) -> Result<Vec<BleScanDevice>, 
         return Err("接続中はスキャンできません。先に切断してください。".to_string());
     }
     state
-        .push_log("info", "[BLE] App Mode (80ND) デバイスをスキャンしています…")
+        .push_log(
+            "info",
+            "[BLE] App Mode (80ND) デバイスをスキャンしています…",
+        )
         .await;
     let devices = scan_devices(BLE_SCAN_TIMEOUT)
         .await
@@ -619,7 +618,10 @@ pub async fn ble_scan(state: State<'_, AppState>) -> Result<Vec<BleScanDevice>, 
     state
         .push_log(
             "info",
-            format!("[BLE] スキャン完了: {} 件の候補が見つかりました", filtered.len()),
+            format!(
+                "[BLE] スキャン完了: {} 件の候補が見つかりました",
+                filtered.len()
+            ),
         )
         .await;
     Ok(filtered)
@@ -737,7 +739,11 @@ pub async fn ble_read_state(state: State<'_, AppState>) -> Result<DeviceStateDto
             "info",
             format!(
                 "[BLE] cmd=0x000B / cmd=0x0002 (2768B) 読み込み完了 (CRC={}, cur_slot={})",
-                if snapshot.crc_valid { "一致" } else { "不一致" },
+                if snapshot.crc_valid {
+                    "一致"
+                } else {
+                    "不一致"
+                },
                 snapshot.config.cur_slot_raw()
             ),
         )
@@ -896,7 +902,10 @@ pub async fn ble_write_config(
             .await;
     } else {
         state
-            .push_log("info", "[BLE] 設定に変更箇所がないため書き込みを省略しました")
+            .push_log(
+                "info",
+                "[BLE] 設定に変更箇所がないため書き込みを省略しました",
+            )
             .await;
     }
 
@@ -1053,8 +1062,7 @@ pub async fn ble_write_macro(
             .map_err(|err| format!("マクロ書き込みに失敗しました: {err}"))?;
 
         let step_count = outcome.readback.steps().len();
-        connected.macro_steps[slot.index()][macro_idx.index()] =
-            outcome.readback.steps().to_vec();
+        connected.macro_steps[slot.index()][macro_idx.index()] = outcome.readback.steps().to_vec();
         if let Some(snap) = connected.snapshot.as_mut() {
             let mut macro_slot = snap.config.macro_slot(slot);
             macro_slot.flag = outcome.flag;
@@ -1144,10 +1152,7 @@ pub async fn ble_restore_backup(
                 let Ok(index) = MacroIndex::try_from(item.index) else {
                     continue;
                 };
-                let snap = connected
-                    .snapshot
-                    .as_ref()
-                    .expect("snapshot populated");
+                let snap = connected.snapshot.as_ref().expect("snapshot populated");
                 if is_skipped_steps(snap.config.macro_record(slot, index).max_steps) {
                     continue;
                 }

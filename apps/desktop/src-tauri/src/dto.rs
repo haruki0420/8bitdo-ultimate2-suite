@@ -434,11 +434,7 @@ pub fn build_scan_devices(devices: Vec<BleDevice>) -> Vec<BleScanDevice> {
             is_app: device.is_app,
         })
         .collect();
-    out.sort_by(|a, b| {
-        b.rssi
-            .cmp(&a.rssi)
-            .then_with(|| a.address.cmp(&b.address))
-    });
+    out.sort_by(|a, b| b.rssi.cmp(&a.rssi).then_with(|| a.address.cmp(&b.address)));
     out
 }
 
@@ -920,8 +916,9 @@ pub fn build_config_write_plan(
 
     if let Some(mappings) = &req.button_mappings {
         for edit in mappings {
-            let button = ButtonIndex::from_index(usize::from(edit.index))
-                .ok_or_else(|| format!("ボタンインデックス {} が範囲外です (0..=21)。", edit.index))?;
+            let button = ButtonIndex::from_index(usize::from(edit.index)).ok_or_else(|| {
+                format!("ボタンインデックス {} が範囲外です (0..=21)。", edit.index)
+            })?;
             let target = KeyMap::from_bits(edit.target_bits);
             if !target.is_single_documented() {
                 return Err(format!(
@@ -942,7 +939,9 @@ pub fn build_config_write_plan(
 
     if let Some(sticks) = &req.sticks {
         if sticks.left_start > 127 || sticks.right_start > 127 {
-            return Err("スティック中心デッドゾーンは 0..=127 の範囲で指定してください。".to_string());
+            return Err(
+                "スティック中心デッドゾーンは 0..=127 の範囲で指定してください。".to_string(),
+            );
         }
         if sticks.left_end > 128 || sticks.right_end > 128 {
             return Err("スティック外側有効範囲は 0..=128 の範囲で指定してください。".to_string());
@@ -979,10 +978,20 @@ pub fn build_config_write_plan(
     if let Some(rumble) = &req.rumble {
         let left = *RumbleRecord::LEVELS
             .get(usize::from(rumble.left_level))
-            .ok_or_else(|| format!("左モーター振動レベル {} が範囲外です (0..=5)。", rumble.left_level))?;
+            .ok_or_else(|| {
+                format!(
+                    "左モーター振動レベル {} が範囲外です (0..=5)。",
+                    rumble.left_level
+                )
+            })?;
         let right = *RumbleRecord::LEVELS
             .get(usize::from(rumble.right_level))
-            .ok_or_else(|| format!("右モーター振動レベル {} が範囲外です (0..=5)。", rumble.right_level))?;
+            .ok_or_else(|| {
+                format!(
+                    "右モーター振動レベル {} が範囲外です (0..=5)。",
+                    rumble.right_level
+                )
+            })?;
         plan.push(ConfigEdit::Rumble {
             slot,
             record: RumbleRecord {
@@ -1031,7 +1040,10 @@ pub fn build_config_write_plan(
                 let color = parse_rgb_hex(&led.color_hex)?;
                 let bg_color = parse_rgb_hex(&led.bg_color_hex)?;
                 if led.speed > 15 {
-                    return Err(format!("LED エフェクト速度は 0..=15 です（{}）。", led.speed));
+                    return Err(format!(
+                        "LED エフェクト速度は 0..=15 です（{}）。",
+                        led.speed
+                    ));
                 }
                 single_theme.flag = 0;
                 match led.default_preset.as_str() {
@@ -1086,7 +1098,9 @@ pub fn build_config_write_plan(
 fn parse_rgb_hex(raw: &str) -> Result<Argb, String> {
     let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
     if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!("RGB カラーは #RRGGBB 形式で指定してください: {raw}"));
+        return Err(format!(
+            "RGB カラーは #RRGGBB 形式で指定してください: {raw}"
+        ));
     }
     let rgb = u32::from_str_radix(hex, 16)
         .map_err(|_| format!("RGB カラーの解釈に失敗しました: {raw}"))?;
@@ -1153,7 +1167,9 @@ fn parse_macro_step_key_names(names: &[String]) -> Result<u16, String> {
             "L3" | "LS" => KeyMap::L3,
             "R3" | "RS" => KeyMap::R3,
             other => {
-                return Err(format!("マクロステップに未対応のボタン名があります: {other}"));
+                return Err(format!(
+                    "マクロステップに未対応のボタン名があります: {other}"
+                ));
             }
         };
         mask |= (key.bits() & 0xFFFF) as u16;
@@ -1316,15 +1332,14 @@ pub fn export_macro_format(req: &MacroExportRequestDto) -> Result<String, String
             .map_err(|err| format!("JSON シリアライズに失敗しました: {err}")),
         "toml" => toml::to_string_pretty(&file)
             .map_err(|err| format!("TOML シリアライズに失敗しました: {err}")),
-        other => Err(format!("未対応のエクスポート形式です: {other} (json / toml)")),
+        other => Err(format!(
+            "未対応のエクスポート形式です: {other} (json / toml)"
+        )),
     }
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let bytes: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err("共有コードの Base64 長さが不正です。".to_string());
     }
@@ -1621,10 +1636,16 @@ mod tests {
         let prepared = plan.prepare(&snapshot).expect("prepare succeeds");
         assert!(!prepared.is_noop());
         assert_eq!(prepared.expected().profile_name(Slot::S1), "Speed");
-        assert_eq!(prepared.expected().map_key_entry(Slot::S1, ButtonIndex::P1), KeyMap::B);
+        assert_eq!(
+            prepared.expected().map_key_entry(Slot::S1, ButtonIndex::P1),
+            KeyMap::B
+        );
         // Untouched 0xFFFFFFFF entry was preserved.
         assert_eq!(
-            prepared.expected().map_key_entry(Slot::S1, ButtonIndex::X).bits(),
+            prepared
+                .expected()
+                .map_key_entry(Slot::S1, ButtonIndex::X)
+                .bits(),
             u32::MAX
         );
         assert_eq!(prepared.expected().hotwheel_theme(Slot::S1).flag, 1);

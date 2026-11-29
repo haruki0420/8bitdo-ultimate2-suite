@@ -120,7 +120,9 @@ pub fn write_auto_backup(
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
-                return Err(format!("バックアップディレクトリの作成に失敗しました: {err}"));
+                return Err(format!(
+                    "バックアップディレクトリの作成に失敗しました: {err}"
+                ));
             }
         }
     }
@@ -257,7 +259,10 @@ pub fn list_backups(backups_root: &Path) -> Result<Vec<BackupEntryDto>, String> 
         let Ok(cfg_meta) = fs::symlink_metadata(&config_path) else {
             continue;
         };
-        if cfg_meta.file_type().is_symlink() || !cfg_meta.is_file() || cfg_meta.len() != CONFIG_SIZE as u64 {
+        if cfg_meta.file_type().is_symlink()
+            || !cfg_meta.is_file()
+            || cfg_meta.len() != CONFIG_SIZE as u64
+        {
             continue;
         }
 
@@ -433,7 +438,12 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|err| format!("ファイル {} の書き込みに失敗しました: {err}", path.display()))
+        .map_err(|err| {
+            format!(
+                "ファイル {} の書き込みに失敗しました: {err}",
+                path.display()
+            )
+        })
 }
 
 /// Convert UNIX epoch seconds into `(YYYYMMDD-HHMMSS, YYYY-MM-DDTHH:MM:SSZ)`
