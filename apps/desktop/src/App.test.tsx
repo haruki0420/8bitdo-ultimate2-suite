@@ -575,4 +575,303 @@ describe("App", () => {
     openView("マクロ");
     expect(screen.getByText("コントローラの設定データをまだ読み込めていません。")).toBeInTheDocument();
   });
+
+  it("curSlot=null / curSlotRaw=6 (実機未知値) で誤フォールバックせず不明表示・全スロット切替有効になる", async () => {
+    const makeSlot = (slotIndex: number, name: string) => ({
+      slotIndex,
+      slotNumber: slotIndex + 1,
+      slotFlag: 0x20200911,
+      slotFlagHex: "0x20200911",
+      name,
+      mapKeyFlag: 1,
+      buttonMappings: [],
+      sticks: {
+        flag: 1,
+        leftStart: 0,
+        leftEnd: 128,
+        rightStart: 0,
+        rightEnd: 128,
+        invertLx: false,
+        invertLy: false,
+        invertRx: false,
+        invertRy: false,
+        swapSticks: false,
+        swapDpadStick: false,
+        zeroDeadzone: false,
+      },
+      triggers: {
+        flag: 1,
+        leftStart: 0,
+        leftEnd: 255,
+        rightStart: 0,
+        rightEnd: 255,
+        swapLr: false,
+      },
+      specialFlag: 1,
+      specialBits: 0,
+      rumble: {
+        flag: 1,
+        enabled: true,
+        left: 0.6,
+        right: 0.6,
+        level: 3,
+        leftLevel: 3,
+        rightLevel: 3,
+      },
+      led: {
+        category: "default",
+        dynamic: { flag: 1, colorHex: "#0EA5E9", bgColorHex: "#2B5BB5" },
+        hotwheel: { flag: 0, colorHex: "#F97316", bgColorHex: "#DC2626", speed: 7 },
+        single: { flag: 0, colorsHex: Array(24).fill("#2B5BB5") },
+      },
+      macroSlotFlag: 1,
+      macroTotalCnt: 1,
+      macros: [
+        {
+          index: 0,
+          number: 1,
+          name: `M1-${name}`,
+          gamepadMode: 0,
+          specialFlag: 1,
+          maxSteps: 1,
+          offset: 0,
+          triggerBits: 0,
+          triggerName: "None",
+          cyclesNum: 1,
+          intervalMs: 10,
+          steps: [
+            {
+              msTimes: 50,
+              keysBits: 0x2000,
+              keyNames: ["A"],
+              leftX: 127,
+              leftY: 127,
+              rightX: 127,
+              rightY: 127,
+              ltValue: 0,
+              rtValue: 0,
+            },
+          ],
+        },
+      ],
+    });
+
+    const unknownCurSlotState = {
+      version: {
+        rawBytes: [0xc9, 0, 0, 0],
+        rawHex: "C9000000",
+        text: "",
+        valueU32: 201,
+        formatted: "v2.01 (0xC9)",
+      },
+      config: {
+        rawBytes: [],
+        storedCrc: 0x2c55,
+        computedCrc: 0x2c55,
+        crcValid: true,
+        gamepadModeRaw: 0,
+        gamepadModeLabel: "Switch (0)",
+        curSlotRaw: 6,
+        curSlot: null,
+        slotFlags: [0x20200911, 0x20200911, 0x20200911],
+        slotFlagsHex: ["0x20200911", "0x20200911", "0x20200911"],
+      },
+      slots: [makeSlot(0, "Alpha"), makeSlot(1, "Beta"), makeSlot(2, "Gamma")],
+      logs: [],
+    };
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "app_info":
+          return { name: "Padbench", version: "0.1.0", tauriVersion: "2.0.0" };
+        case "ble_scan":
+          return [{ name: "80ND", address: "AA:BB:CC:DD:EE:01", rssi: -52, isApp: true }];
+        case "ble_connect":
+          return { name: "80ND", address: "AA:BB:CC:DD:EE:01", mtu: 200 };
+        case "ble_read_state":
+          return unknownCurSlotState;
+        case "ble_list_backups":
+          return [];
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByTestId("app-version");
+
+    fireEvent.click(screen.getByRole("button", { name: "スキャン" }));
+    await screen.findByText("AA:BB:CC:DD:EE:01");
+    fireEvent.click(screen.getByRole("button", { name: "接続する" }));
+    await screen.findByText("v2.01 (0xC9)");
+
+    // CurrentValuesScreen displays 不明 (raw=6) instead of スロット 1
+    openView("現在値");
+    expect(screen.getByText("不明 (raw=6)")).toBeInTheDocument();
+    expect(screen.queryByText(/スロット 1 \(index=0\)/)).toBeNull();
+
+    // SettingsScreen marks no card as active and enables all P1/P2/P3 switch buttons
+    openView("設定");
+    expect(screen.queryByText("読み込み中")).toBeNull();
+    expect(screen.getByRole("button", { name: "P1 へ切り替え" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "P2 へ切り替え" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "P3 へ切り替え" })).toBeEnabled();
+  });
+
+  it("マクロ編集中に別スロットの設定を書き込んでも未保存マクロと activeSlotIndex が消えない", async () => {
+    const makeSlot = (slotIndex: number, name: string) => ({
+      slotIndex,
+      slotNumber: slotIndex + 1,
+      slotFlag: 0x20200911,
+      slotFlagHex: "0x20200911",
+      name,
+      mapKeyFlag: 1,
+      buttonMappings: [],
+      sticks: {
+        flag: 1,
+        leftStart: 10,
+        leftEnd: 120,
+        rightStart: 10,
+        rightEnd: 120,
+        invertLx: false,
+        invertLy: false,
+        invertRx: false,
+        invertRy: false,
+        swapSticks: false,
+        swapDpadStick: false,
+        zeroDeadzone: false,
+      },
+      triggers: {
+        flag: 1,
+        leftStart: 0,
+        leftEnd: 255,
+        rightStart: 0,
+        rightEnd: 255,
+        swapLr: false,
+      },
+      specialFlag: 1,
+      specialBits: 0,
+      rumble: {
+        flag: 1,
+        enabled: true,
+        left: 0.6,
+        right: 0.6,
+        level: 3,
+        leftLevel: 3,
+        rightLevel: 3,
+      },
+      led: {
+        category: "default",
+        dynamic: { flag: 1, colorHex: "#0EA5E9", bgColorHex: "#2B5BB5" },
+        hotwheel: { flag: 0, colorHex: "#F97316", bgColorHex: "#DC2626", speed: 7 },
+        single: { flag: 0, colorsHex: Array(24).fill("#2B5BB5") },
+      },
+      macroSlotFlag: 1,
+      macroTotalCnt: 1,
+      macros: [
+        {
+          index: 0,
+          number: 1,
+          name: `M1-${name}`,
+          gamepadMode: 0,
+          specialFlag: 1,
+          maxSteps: 1,
+          offset: 0,
+          triggerBits: 0,
+          triggerName: "None",
+          cyclesNum: 1,
+          intervalMs: 10,
+          steps: [
+            {
+              msTimes: 50,
+              keysBits: 0x2000,
+              keyNames: ["A"],
+              leftX: 127,
+              leftY: 127,
+              rightX: 127,
+              rightY: 127,
+              ltValue: 0,
+              rtValue: 0,
+            },
+          ],
+        },
+      ],
+    });
+
+    const stateDto = {
+      version: {
+        rawBytes: [0xc9, 0, 0, 0],
+        rawHex: "C9000000",
+        text: "",
+        valueU32: 201,
+        formatted: "v2.01 (0xC9)",
+      },
+      config: {
+        rawBytes: [],
+        storedCrc: 0x1234,
+        computedCrc: 0x1234,
+        crcValid: true,
+        gamepadModeRaw: 0,
+        gamepadModeLabel: "Switch (0)",
+        curSlotRaw: 0,
+        curSlot: 0,
+        slotFlags: [0x20200911, 0x20200911, 0x20200911],
+        slotFlagsHex: ["0x20200911", "0x20200911", "0x20200911"],
+      },
+      slots: [makeSlot(0, "Alpha"), makeSlot(1, "Beta"), makeSlot(2, "Gamma")],
+      logs: [],
+    };
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "app_info":
+          return { name: "Padbench", version: "0.1.0", tauriVersion: "2.0.0" };
+        case "ble_scan":
+          return [{ name: "80ND", address: "AA:BB:CC:DD:EE:01", rssi: -52, isApp: true }];
+        case "ble_connect":
+          return { name: "80ND", address: "AA:BB:CC:DD:EE:01", mtu: 200 };
+        case "ble_read_state":
+        case "ble_write_config":
+          return stateDto;
+        case "ble_list_backups":
+          return [];
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByTestId("app-version");
+
+    fireEvent.click(screen.getByRole("button", { name: "スキャン" }));
+    await screen.findByText("AA:BB:CC:DD:EE:01");
+    fireEvent.click(screen.getByRole("button", { name: "接続する" }));
+    await screen.findByText("v2.01 (0xC9)");
+
+    // Select P3 (slot index 2) on Macros screen and edit M1 name without writing macro yet.
+    openView("マクロ");
+    fireEvent.click(screen.getByRole("button", { name: /P3: Gamma/ }));
+    const macroNameInput = screen.getByLabelText("マクロ名（最大 16 文字）") as HTMLInputElement;
+    fireEvent.change(macroNameInput, { target: { value: "編集途中コンボ" } });
+    expect(macroNameInput.value).toBe("編集途中コンボ");
+
+    // Go to Settings (still on P3) and trigger config write for P3.
+    openView("設定");
+    expect(screen.getByText("プロファイル 3 — Gamma")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "プロファイルを書き込む" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "ble_write_config",
+        expect.objectContaining({ req: expect.objectContaining({ slot: 2 }) }),
+      );
+    });
+
+    // activeSlotIndex must stay on P3 (not forced back to curSlot=0),
+    // and unsaved macro edit on P3 must still be intact.
+    expect(screen.getByText("プロファイル 3 — Gamma")).toBeInTheDocument();
+    openView("マクロ");
+    expect((screen.getByLabelText("マクロ名（最大 16 文字）") as HTMLInputElement).value).toBe(
+      "編集途中コンボ",
+    );
+  });
 });

@@ -76,13 +76,13 @@ export function SafetyRail({
         <div className="mt-1 flex items-center justify-between gap-2">
           <span>マクロ記録</span>
           <span className="font-mono font-semibold text-on-surface">
-            {recording ? "記録中（書込ロック）" : "待機"}
+            {recording ? "記録中（書き込みロック）" : "待機"}
           </span>
         </div>
         <div className="mt-1 flex items-center justify-between gap-2">
           <span>自動バックアップ</span>
           <span className="font-mono font-semibold text-on-surface">
-            {backupsCount > 0 ? `${backupsCount} 世代保存済み` : "初回書込前に自動保存"}
+            {backupsCount > 0 ? `${backupsCount} 世代保存済み` : "初回書き込み前に自動保存"}
           </span>
         </div>
       </div>

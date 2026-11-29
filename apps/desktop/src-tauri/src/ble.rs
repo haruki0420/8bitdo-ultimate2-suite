@@ -1,11 +1,11 @@
 //! BLE App Mode session management, single-loop adaptive keepalive /
-//! input monitor / 20 ms macro recorder, lean safety guards, and P3/P4 write commands.
+//! input monitor / realtime macro recorder, lean safety guards, and P3/P4 write commands.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eightbitdo_core::config_ops::{ConfigWriteTimeouts, PreparedConfigWrite};
 use eightbitdo_core::macro_ops::{is_skipped_steps, MacroBackup, MacroEntry, MacroWritePlan};
@@ -14,14 +14,17 @@ use eightbitdo_core::{
     VersionInfo, APP_BLE_NAME,
 };
 use eightbitdo_protocol::commands::SaveTransport;
-use eightbitdo_protocol::config_bt2::{MacroIndex, Slot, MACROS_PER_SLOT};
+use eightbitdo_protocol::config_bt2::{Bt2Config, MacroIndex, Slot, MACROS_PER_SLOT};
 use eightbitdo_protocol::keymap::KeyMap;
 use eightbitdo_protocol::macro_data::MacroStep;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 
-use crate::backup::{list_backups, load_backup, validate_backup_id, write_auto_backup};
+use crate::backup::{
+    list_backups, load_backup, validate_backup_id, validate_manifest_macros, write_auto_backup,
+    LoadedBackup,
+};
 use crate::dto::{
     build_config_write_plan, build_device_state_dto, build_scan_devices, export_macro_format,
     macro_steps_to_dtos, normalize_input_report, parse_macro_import, parse_macro_steps_input,
@@ -42,8 +45,14 @@ const IN_PROGRESS_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_IN_PROGRESS_RETRIES: u32 = 15;
 const MAX_LOGS: usize = 200;
 
-struct ConnectedSession {
-    session: Session<BleTransport>,
+/// Operation mode state machine stored in a single `AtomicU8` to eliminate
+/// TOCTOU races between macro recording and device write commands.
+const OP_IDLE: u8 = 0;
+const OP_WRITING: u8 = 1;
+const OP_RECORDING: u8 = 2;
+
+struct ConnectedSession<T: Transport = BleTransport> {
+    session: Session<T>,
     info: ConnectionInfo,
     version: Option<VersionInfo>,
     snapshot: Option<ConfigSnapshot>,
@@ -56,23 +65,54 @@ struct PollingHandle {
     task: JoinHandle<()>,
 }
 
-/// RAII guard for [`AppState::write_in_progress`] to prevent concurrent writes.
+/// RAII guard transitioning [`AppState::op_mode`] from `OP_IDLE` to `OP_WRITING`
+/// and releasing `OP_WRITING` back to `OP_IDLE` on drop.
 struct WriteGuard<'a> {
-    flag: &'a AtomicBool,
+    op_mode: &'a AtomicU8,
 }
 
 impl<'a> WriteGuard<'a> {
-    fn acquire(flag: &'a AtomicBool) -> Result<Self, String> {
-        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| "別の書き込み処理が実行中です。完了までお待ちください。".to_string())?;
-        Ok(Self { flag })
+    fn acquire(op_mode: &'a AtomicU8) -> Result<Self, String> {
+        match op_mode.compare_exchange(OP_IDLE, OP_WRITING, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(Self { op_mode }),
+            Err(OP_WRITING) => {
+                Err("別の書き込み処理が実行中です。完了までお待ちください。".to_string())
+            }
+            Err(OP_RECORDING) => Err(
+                "マクロ記録中は書き込みできません。先に「記録を停止」を押してください。"
+                    .to_string(),
+            ),
+            Err(_) => Err("別の操作が実行中です。完了までお待ちください。".to_string()),
+        }
     }
 }
 
 impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
+        let _ =
+            self.op_mode
+                .compare_exchange(OP_WRITING, OP_IDLE, Ordering::AcqRel, Ordering::Acquire);
     }
+}
+
+fn try_enter_recording(op_mode: &AtomicU8) -> Result<(), String> {
+    match op_mode.compare_exchange(OP_IDLE, OP_RECORDING, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Ok(()),
+        Err(OP_WRITING) => Err("書き込み処理の実行中はマクロ記録を開始できません。".to_string()),
+        Err(OP_RECORDING) => Err("すでにマクロ記録中です。".to_string()),
+        Err(_) => Err("別の操作が実行中のためマクロ記録を開始できません。".to_string()),
+    }
+}
+
+/// Transition `OP_RECORDING -> OP_IDLE` without ever clobbering `OP_WRITING`.
+fn leave_recording(op_mode: &AtomicU8) -> bool {
+    op_mode
+        .compare_exchange(OP_RECORDING, OP_IDLE, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+fn is_recording_mode(op_mode: &AtomicU8) -> bool {
+    op_mode.load(Ordering::Acquire) == OP_RECORDING
 }
 
 /// Shared BLE state managed by Tauri.
@@ -80,9 +120,8 @@ pub struct AppState {
     session: Arc<Mutex<Option<ConnectedSession>>>,
     polling: Mutex<Option<PollingHandle>>,
     monitor_enabled: Arc<AtomicBool>,
-    recording: Arc<AtomicBool>,
+    op_mode: Arc<AtomicU8>,
     recorder: Arc<StdMutex<MacroRecorder>>,
-    write_in_progress: Arc<AtomicBool>,
     loop_wake: Arc<Notify>,
     logs: Arc<Mutex<VecDeque<LogEntryDto>>>,
 }
@@ -100,9 +139,8 @@ impl AppState {
             session: Arc::new(Mutex::new(None)),
             polling: Mutex::new(None),
             monitor_enabled: Arc::new(AtomicBool::new(false)),
-            recording: Arc::new(AtomicBool::new(false)),
+            op_mode: Arc::new(AtomicU8::new(OP_IDLE)),
             recorder: Arc::new(StdMutex::new(MacroRecorder::new())),
-            write_in_progress: Arc::new(AtomicBool::new(false)),
             loop_wake: Arc::new(Notify::new()),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOGS))),
         }
@@ -111,19 +149,6 @@ impl AppState {
     async fn push_log(&self, level: &str, message: impl Into<String>) {
         push_log_to(&self.logs, level, message).await;
     }
-
-    async fn snapshot_logs(&self) -> Vec<LogEntryDto> {
-        self.logs.lock().await.iter().cloned().collect()
-    }
-}
-
-fn ensure_not_recording(recording: &AtomicBool) -> Result<(), String> {
-    if recording.load(Ordering::Acquire) {
-        return Err(
-            "マクロ記録中は書き込みできません。先に「記録を停止」を押してください。".to_string(),
-        );
-    }
-    Ok(())
 }
 
 fn is_in_progress_error(err: &CoreError) -> bool {
@@ -143,6 +168,10 @@ async fn push_log_to(logs: &Mutex<VecDeque<LogEntryDto>>, level: &str, message: 
         level: level.to_string(),
         message: message.into(),
     });
+}
+
+async fn snapshot_logs_from(logs: &Mutex<VecDeque<LogEntryDto>>) -> Vec<LogEntryDto> {
+    logs.lock().await.iter().cloned().collect()
 }
 
 fn format_utc_hms() -> String {
@@ -171,7 +200,7 @@ async fn stop_polling_handle(state: &AppState) {
         let _ = handle.task.await;
     }
     state.monitor_enabled.store(false, Ordering::Release);
-    state.recording.store(false, Ordering::Release);
+    leave_recording(&state.op_mode);
     if let Ok(mut rec) = state.recorder.lock() {
         rec.clear();
     }
@@ -228,13 +257,13 @@ async fn handle_unexpected_disconnect(
     app: &AppHandle,
     session_arc: &Mutex<Option<ConnectedSession>>,
     monitor_enabled: &AtomicBool,
-    recording: &AtomicBool,
+    op_mode: &AtomicU8,
     recorder: &StdMutex<MacroRecorder>,
     logs_arc: &Mutex<VecDeque<LogEntryDto>>,
     reason: &str,
 ) {
     monitor_enabled.store(false, Ordering::Release);
-    if recording.swap(false, Ordering::AcqRel) {
+    if leave_recording(op_mode) {
         let (steps, total_ms) = recorder
             .lock()
             .map(|r| (r.step_count(), r.total_ms()))
@@ -272,7 +301,7 @@ fn spawn_polling_loop(app: AppHandle, state: &AppState) -> PollingHandle {
     let stop_worker = Arc::clone(&stop_flag);
     let session_arc = Arc::clone(&state.session);
     let monitor_enabled = Arc::clone(&state.monitor_enabled);
-    let recording = Arc::clone(&state.recording);
+    let op_mode = Arc::clone(&state.op_mode);
     let recorder = Arc::clone(&state.recorder);
     let loop_wake = Arc::clone(&state.loop_wake);
     let logs_arc = Arc::clone(&state.logs);
@@ -286,7 +315,7 @@ fn spawn_polling_loop(app: AppHandle, state: &AppState) -> PollingHandle {
                 break;
             }
 
-            let fast = monitor_enabled.load(Ordering::Acquire) || recording.load(Ordering::Acquire);
+            let fast = monitor_enabled.load(Ordering::Acquire) || is_recording_mode(&op_mode);
             let interval = if fast {
                 ACTIVE_POLL_INTERVAL
             } else {
@@ -300,12 +329,14 @@ fn spawn_polling_loop(app: AppHandle, state: &AppState) -> PollingHandle {
             }
 
             let is_monitoring = monitor_enabled.load(Ordering::Acquire);
-            let is_recording = recording.load(Ordering::Acquire);
+            let is_recording = is_recording_mode(&op_mode);
             let poll_wait = if is_monitoring || is_recording {
                 INPUT_POLL_WAIT
             } else {
                 IDLE_POLL_DRAIN_WAIT
             };
+
+            let mut recorded_status: Option<(usize, u32)> = None;
 
             let poll_result = {
                 let guard = session_arc.lock().await;
@@ -330,7 +361,18 @@ fn spawn_polling_loop(app: AppHandle, state: &AppState) -> PollingHandle {
                                     };
                                     match connected.session.try_next_input(wait).await {
                                         Ok(Some(report)) => {
-                                            if is_monitoring || is_recording {
+                                            // Feed every received input report into MacroRecorder
+                                            // BEFORE LatestReportGate coalescing so no rapid
+                                            // button press is dropped during recording.
+                                            if is_recording_mode(&op_mode) {
+                                                let mut rec = recorder.lock().unwrap_or_else(
+                                                    std::sync::PoisonError::into_inner,
+                                                );
+                                                rec.push_report_at(&report, Instant::now());
+                                                recorded_status =
+                                                    Some((rec.step_count(), rec.total_ms()));
+                                            }
+                                            if monitor_enabled.load(Ordering::Acquire) {
                                                 gate.push(report);
                                             }
                                         }
@@ -371,7 +413,7 @@ fn spawn_polling_loop(app: AppHandle, state: &AppState) -> PollingHandle {
                         &app,
                         &session_arc,
                         &monitor_enabled,
-                        &recording,
+                        &op_mode,
                         &recorder,
                         &logs_arc,
                         &reason,
@@ -385,7 +427,7 @@ fn spawn_polling_loop(app: AppHandle, state: &AppState) -> PollingHandle {
                         &app,
                         &session_arc,
                         &monitor_enabled,
-                        &recording,
+                        &op_mode,
                         &recorder,
                         &logs_arc,
                         &reason,
@@ -395,15 +437,8 @@ fn spawn_polling_loop(app: AppHandle, state: &AppState) -> PollingHandle {
                 }
             }
 
-            if let Some((report, dropped)) = gate.take_ready() {
-                if recording.load(Ordering::Acquire) {
-                    let (steps, total_ms) = {
-                        let mut rec = recorder
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        rec.push_report(&report);
-                        (rec.step_count(), rec.total_ms())
-                    };
+            if let Some((steps, total_ms)) = recorded_status {
+                if is_recording_mode(&op_mode) {
                     let _ = app.emit(
                         RECORDING_STATUS_EVENT,
                         &RecordingStatusEvent {
@@ -413,7 +448,9 @@ fn spawn_polling_loop(app: AppHandle, state: &AppState) -> PollingHandle {
                         },
                     );
                 }
+            }
 
+            if let Some((report, dropped)) = gate.take_ready() {
                 if monitor_enabled.load(Ordering::Acquire) {
                     let event = normalize_input_report(report, dropped);
                     if app.emit(INPUT_REPORT_EVENT, &event).is_err() {
@@ -427,8 +464,8 @@ fn spawn_polling_loop(app: AppHandle, state: &AppState) -> PollingHandle {
     PollingHandle { stop_flag, task }
 }
 
-async fn read_all_non_empty_macros(
-    session: &Session<BleTransport>,
+async fn read_all_non_empty_macros<T: Transport>(
+    session: &Session<T>,
     snapshot: &ConfigSnapshot,
     logs: &Mutex<VecDeque<LogEntryDto>>,
 ) -> [[Vec<MacroStep>; MACROS_PER_SLOT]; 3] {
@@ -461,8 +498,8 @@ async fn read_all_non_empty_macros(
     macro_steps
 }
 
-async fn ensure_loaded_snapshot(
-    connected: &mut ConnectedSession,
+async fn ensure_loaded_snapshot<T: Transport>(
+    connected: &mut ConnectedSession<T>,
     logs: &Mutex<VecDeque<LogEntryDto>>,
 ) -> Result<(), String> {
     if connected.version.is_none() {
@@ -485,22 +522,25 @@ async fn ensure_loaded_snapshot(
     Ok(())
 }
 
-async fn ensure_session_auto_backup(
-    app: &AppHandle,
-    connected: &mut ConnectedSession,
+async fn ensure_session_auto_backup_to<T: Transport>(
+    backups_root: Option<&Path>,
+    connected: &mut ConnectedSession<T>,
     logs: &Mutex<VecDeque<LogEntryDto>>,
 ) -> Result<(), String> {
     if connected.session_backed_up {
         return Ok(());
     }
     ensure_loaded_snapshot(connected, logs).await?;
+    let Some(root) = backups_root else {
+        connected.session_backed_up = true;
+        return Ok(());
+    };
     let snapshot = connected
         .snapshot
         .as_ref()
         .expect("snapshot populated by ensure_loaded_snapshot");
-    let root = backups_root_dir(app)?;
     let entry = write_auto_backup(
-        &root,
+        root,
         connected.version.as_ref(),
         snapshot,
         &connected.macro_steps,
@@ -518,8 +558,8 @@ async fn ensure_session_auto_backup(
     Ok(())
 }
 
-async fn build_macro_backup_from_session(
-    connected: &mut ConnectedSession,
+async fn build_macro_backup_from_session<T: Transport>(
+    connected: &mut ConnectedSession<T>,
     logs: &Mutex<VecDeque<LogEntryDto>>,
 ) -> Result<MacroBackup, String> {
     ensure_loaded_snapshot(connected, logs).await?;
@@ -566,9 +606,45 @@ async fn build_macro_backup_from_session(
         .map_err(|err| format!("マクロバックアップ構造体の構築に失敗しました: {err}"))
 }
 
-async fn current_device_state_dto(
-    connected: &ConnectedSession,
-    state: &AppState,
+/// Build a [`MacroBackup`] directly from a snapshot and in-memory backup steps
+/// (never consulting stale session caches or issuing `read_macro` against un-restored flash).
+fn build_macro_backup_from_steps(
+    snapshot: ConfigSnapshot,
+    steps_by_slot: &[[Vec<MacroStep>; MACROS_PER_SLOT]; 3],
+) -> Result<MacroBackup, String> {
+    let mut entries = Vec::with_capacity(3 * MACROS_PER_SLOT);
+    for slot in Slot::ALL {
+        for index in MacroIndex::ALL {
+            let record = snapshot.config.macro_record(slot, index);
+            if is_skipped_steps(record.max_steps) {
+                let entry = MacroEntry::new(slot, index, record, Vec::new())
+                    .map_err(|err| format!("空マクロエントリの構築に失敗しました: {err}"))?;
+                entries.push(entry);
+                continue;
+            }
+            let steps = &steps_by_slot[slot.index()][index.index()];
+            if steps.len() != usize::from(record.max_steps) {
+                return Err(format!(
+                    "バックアップ内 P{} M{} のステップ数 ({}) が config.bin の max_steps ({}) と一致しません。",
+                    slot.number(),
+                    index.index() + 1,
+                    steps.len(),
+                    record.max_steps
+                ));
+            }
+            let raw: Vec<u8> = steps.iter().flat_map(|step| step.to_bytes()).collect();
+            let entry = MacroEntry::new(slot, index, record, raw)
+                .map_err(|err| format!("復元用マクロエントリの構築に失敗しました: {err}"))?;
+            entries.push(entry);
+        }
+    }
+    MacroBackup::new(snapshot, entries)
+        .map_err(|err| format!("復元用マクロバックアップの構築に失敗しました: {err}"))
+}
+
+async fn current_device_state_dto<T: Transport>(
+    connected: &ConnectedSession<T>,
+    logs_mutex: &Mutex<VecDeque<LogEntryDto>>,
 ) -> Result<DeviceStateDto, String> {
     let version = connected
         .version
@@ -578,7 +654,7 @@ async fn current_device_state_dto(
         .snapshot
         .as_ref()
         .ok_or_else(|| "2768 バイト設定が未読み込みです。".to_string())?;
-    let logs = state.snapshot_logs().await;
+    let logs = snapshot_logs_from(logs_mutex).await;
     Ok(build_device_state_dto(
         version,
         snapshot,
@@ -587,7 +663,7 @@ async fn current_device_state_dto(
     ))
 }
 
-fn snapshot_from_readback(config: eightbitdo_protocol::config_bt2::Bt2Config) -> ConfigSnapshot {
+fn snapshot_from_readback(config: Bt2Config) -> ConfigSnapshot {
     let stored_crc = config.crc16_stored() as u16;
     let mut check = config.clone();
     let computed_crc = check.recompute_crc();
@@ -597,6 +673,286 @@ fn snapshot_from_readback(config: eightbitdo_protocol::config_bt2::Bt2Config) ->
         computed_crc,
         crc_valid: stored_crc == computed_crc,
     }
+}
+
+fn sync_snapshot_after_macro_write(
+    snap: &mut ConfigSnapshot,
+    slot: Slot,
+    flag: u32,
+    total_cnt: u8,
+    updated_records: &[(MacroIndex, eightbitdo_protocol::config_bt2::MacroRecord)],
+    config_crc_valid: bool,
+) {
+    let mut macro_slot = snap.config.macro_slot(slot);
+    macro_slot.flag = flag;
+    macro_slot.total_cnt = total_cnt;
+    for (idx, record) in updated_records {
+        macro_slot.records[idx.index()] = *record;
+    }
+    snap.config.set_macro_slot(slot, &macro_slot);
+    snap.stored_crc = snap.config.crc16_stored() as u16;
+    let mut check = snap.config.clone();
+    snap.computed_crc = check.recompute_crc();
+    snap.crc_valid = config_crc_valid;
+}
+
+async fn write_config_on_session<T: Transport>(
+    connected: &mut ConnectedSession<T>,
+    req: &ConfigWriteRequestDto,
+    backups_root: Option<&Path>,
+    logs: &Mutex<VecDeque<LogEntryDto>>,
+) -> Result<DeviceStateDto, String> {
+    ensure_session_auto_backup_to(backups_root, connected, logs).await?;
+    let snapshot = connected
+        .snapshot
+        .clone()
+        .ok_or_else(|| "設定スナップショットが未取得です。".to_string())?;
+
+    let (slot, plan) = build_config_write_plan(&snapshot, req)?;
+    let prepared = plan
+        .prepare(&snapshot)
+        .map_err(|err| format!("設定変更の検証に失敗しました: {err}"))?;
+
+    if prepared.is_noop() {
+        push_log_to(
+            logs,
+            "info",
+            "[BLE] 設定に変更箇所がないため書き込みを省略しました",
+        )
+        .await;
+    } else {
+        let outcome = connected
+            .session
+            .write_full_config(&snapshot, &prepared, ConfigWriteTimeouts::default())
+            .await
+            .map_err(|err| format!("設定の書き込みに失敗しました: {err}"))?;
+
+        let new_snapshot = snapshot_from_readback(outcome.read_back);
+        connected.snapshot = Some(new_snapshot);
+        push_log_to(
+            logs,
+            "info",
+            format!(
+                "[BLE] P{} の 2768B 設定を書き込み・読み戻し検証しました (packets={}, regions={})",
+                slot.number(),
+                outcome.packets_sent,
+                outcome.changed.len()
+            ),
+        )
+        .await;
+    }
+
+    current_device_state_dto(connected, logs).await
+}
+
+async fn write_macro_on_session<T: Transport>(
+    connected: &mut ConnectedSession<T>,
+    req: &MacroWriteRequestDto,
+    backups_root: Option<&Path>,
+    logs: &Mutex<VecDeque<LogEntryDto>>,
+) -> Result<DeviceStateDto, String> {
+    let slot = Slot::try_from(req.slot)
+        .map_err(|_| format!("スロット番号 {} が範囲外です (0..=2)。", req.slot))?;
+    let macro_idx = MacroIndex::try_from(req.index)
+        .map_err(|_| format!("マクロ番号 {} が範囲外です (0..=3)。", req.index))?;
+    validate_utf16_name(&req.name, "マクロ名")?;
+    let steps = parse_macro_steps_input(&req.steps)?;
+    let trigger = KeyMap::from_bits(req.trigger_bits);
+
+    ensure_session_auto_backup_to(backups_root, connected, logs).await?;
+    let backup = build_macro_backup_from_session(connected, logs).await?;
+
+    let existing = backup.snapshot().config.macro_record(slot, macro_idx);
+    if is_skipped_steps(existing.max_steps) {
+        return Err(format!(
+            "P{} M{} は空枠 (max_steps={}) のため新規作成は未対応です。既存のマクロ枠を選択してください。",
+            slot.number(),
+            macro_idx.index() + 1,
+            existing.max_steps
+        ));
+    }
+
+    if trigger != existing.key_map && !trigger.is_single_documented() {
+        return Err(format!(
+            "起動ボタン 0x{:08X} はサポートされていない KeyMap 値です。",
+            trigger.bits()
+        ));
+    }
+
+    let plan = MacroWritePlan::new(steps)
+        .with_name(req.name.clone())
+        .with_key_map(trigger)
+        .with_cycles_num(req.cycles_num)
+        .with_interval_ms(req.interval_ms)
+        .with_save_transport(SaveTransport::Ble);
+
+    let outcome = connected
+        .session
+        .write_macro(&backup, slot, macro_idx, &plan)
+        .await
+        .map_err(|err| format!("マクロ書き込みに失敗しました: {err}"))?;
+
+    let readback_len = outcome.readback.steps().len();
+    connected.macro_steps[slot.index()][macro_idx.index()] = outcome.readback.steps().to_vec();
+    if let Some(snap) = connected.snapshot.as_mut() {
+        sync_snapshot_after_macro_write(
+            snap,
+            slot,
+            outcome.flag,
+            outcome.total_cnt,
+            &[(macro_idx, outcome.record)],
+            outcome.config_crc_valid,
+        );
+    }
+
+    // 216 B partial header write does not recompute the 2768 B CRC on device;
+    // record `config_crc_valid` to the internal log only without warning the UI.
+    push_log_to(
+        logs,
+        "info",
+        format!(
+            "[BLE] P{} M{} マクロを書き込み・読み戻し検証しました (steps={readback_len}, packets={}, config_crc={})",
+            slot.number(),
+            macro_idx.index() + 1,
+            outcome.packets_sent,
+            if outcome.config_crc_valid {
+                "valid"
+            } else {
+                "invalid (216B partial)"
+            }
+        ),
+    )
+    .await;
+
+    current_device_state_dto(connected, logs).await
+}
+
+async fn restore_backup_on_session<T: Transport>(
+    connected: &mut ConnectedSession<T>,
+    loaded: &LoadedBackup,
+    backups_root: Option<&Path>,
+    logs: &Mutex<VecDeque<LogEntryDto>>,
+) -> Result<DeviceStateDto, String> {
+    // Validate manifest macro metadata against loaded.config BEFORE touching the device.
+    let mut backup_steps_by_slot: [[Vec<MacroStep>; MACROS_PER_SLOT]; 3] = Default::default();
+    if let Some(manifest) = &loaded.manifest {
+        validate_manifest_macros(&loaded.config, manifest)?;
+        for item in &manifest.macros {
+            let slot = Slot::try_from(item.slot)
+                .map_err(|_| format!("スロット番号 {} が範囲外です。", item.slot))?;
+            let index = MacroIndex::try_from(item.index)
+                .map_err(|_| format!("マクロ番号 {} が範囲外です。", item.index))?;
+            backup_steps_by_slot[slot.index()][index.index()] = item.steps.clone();
+        }
+    }
+
+    ensure_session_auto_backup_to(backups_root, connected, logs).await?;
+    let current_snapshot = connected
+        .snapshot
+        .clone()
+        .ok_or_else(|| "設定スナップショットが未取得です。".to_string())?;
+
+    let prepared = PreparedConfigWrite::from_buffer(&current_snapshot, loaded.config.clone())
+        .map_err(|err| format!("バックアップ設定の検証に失敗しました: {err}"))?;
+    if !prepared.is_noop() {
+        let outcome = connected
+            .session
+            .write_full_config(&current_snapshot, &prepared, ConfigWriteTimeouts::default())
+            .await
+            .map_err(|err| format!("2768B 設定の復元に失敗しました: {err}"))?;
+        connected.snapshot = Some(snapshot_from_readback(outcome.read_back));
+        // Discard stale pre-restore macro cache immediately after config.bin changes.
+        connected.macro_steps = Default::default();
+    }
+
+    let mut restored_macros = 0usize;
+    if let Some(manifest) = &loaded.manifest {
+        for slot in Slot::ALL {
+            let mut plans: Vec<(MacroIndex, MacroWritePlan)> = Vec::new();
+            for index in MacroIndex::ALL {
+                let record = loaded.config.macro_record(slot, index);
+                if is_skipped_steps(record.max_steps) {
+                    continue;
+                }
+                let Some(item) = manifest
+                    .macros
+                    .iter()
+                    .find(|m| m.slot == slot.index() as u8 && m.index == index.index() as u8)
+                else {
+                    return Err(format!(
+                        "バックアップの P{} M{} ステップが不足しています。",
+                        slot.number(),
+                        index.index() + 1
+                    ));
+                };
+                let macro_slot_header = loaded.config.macro_slot(slot);
+                let plan = MacroWritePlan::new(item.steps.clone())
+                    .with_name(item.name.clone())
+                    .with_key_map(KeyMap::from_bits(item.trigger_bits))
+                    .with_cycles_num(item.cycles_num)
+                    .with_interval_ms(item.interval_ms)
+                    .with_header_state(macro_slot_header.flag, macro_slot_header.total_cnt)
+                    .with_save_transport(SaveTransport::Ble);
+                plans.push((index, plan));
+            }
+            if plans.is_empty() {
+                continue;
+            }
+
+            let snap = connected
+                .snapshot
+                .clone()
+                .ok_or_else(|| "設定スナップショットが未取得です。".to_string())?;
+            let slot_backup = build_macro_backup_from_steps(snap, &backup_steps_by_slot)?;
+            let outcome = connected
+                .session
+                .write_macro_slot(&slot_backup, slot, &plans)
+                .await
+                .map_err(|err| {
+                    format!(
+                        "スロット P{} のマクロ復元に失敗しました: {err}",
+                        slot.number()
+                    )
+                })?;
+
+            let mut updated_records = Vec::with_capacity(outcome.readbacks.len());
+            for readback in &outcome.readbacks {
+                connected.macro_steps[slot.index()][readback.index().index()] =
+                    readback.steps().to_vec();
+                updated_records.push((readback.index(), *readback.record()));
+            }
+            if let Some(snap) = connected.snapshot.as_mut() {
+                sync_snapshot_after_macro_write(
+                    snap,
+                    slot,
+                    outcome.flag,
+                    outcome.total_cnt,
+                    &updated_records,
+                    outcome.config_crc_valid,
+                );
+            }
+            restored_macros += outcome.readbacks.len();
+        }
+    } else if !prepared.is_noop() {
+        // Config-only backup (no backup.json): resync macro steps from device matching the new config.
+        let snap = connected
+            .snapshot
+            .clone()
+            .expect("snapshot populated after config restore");
+        connected.macro_steps = read_all_non_empty_macros(&connected.session, &snap, logs).await;
+    }
+
+    push_log_to(
+        logs,
+        "info",
+        format!(
+            "[Backup] バックアップ {} をコントローラへ復元しました (マクロ {} 件復元)",
+            loaded.backup_id, restored_macros
+        ),
+    )
+    .await;
+
+    current_device_state_dto(connected, logs).await
 }
 
 /// Scan nearby BLE peripherals and return `"80ND"` App Mode candidates.
@@ -672,7 +1028,7 @@ pub async fn ble_connect(
     }
 
     state.monitor_enabled.store(false, Ordering::Release);
-    state.recording.store(false, Ordering::Release);
+    leave_recording(&state.op_mode);
     if let Ok(mut rec) = state.recorder.lock() {
         rec.clear();
     }
@@ -711,55 +1067,41 @@ pub async fn ble_disconnect(state: State<'_, AppState>) -> Result<(), String> {
 /// BLE session and cache them in [`ConnectedSession`].
 #[tauri::command]
 pub async fn ble_read_state(state: State<'_, AppState>) -> Result<DeviceStateDto, String> {
-    let (version, snapshot) = {
-        let mut guard = state.session.lock().await;
-        let connected = guard
-            .as_mut()
-            .ok_or_else(|| "コントローラに接続していません。".to_string())?;
-        let version = connected
-            .session
-            .read_version()
-            .await
-            .map_err(|err| format!("バージョン読み込みに失敗しました: {err}"))?;
-        let snapshot = connected
-            .session
-            .read_config_snapshot()
-            .await
-            .map_err(|err| format!("2768 バイト設定の読み込みに失敗しました: {err}"))?;
-        let macro_steps =
-            read_all_non_empty_macros(&connected.session, &snapshot, &state.logs).await;
-        connected.version = Some(version.clone());
-        connected.snapshot = Some(snapshot.clone());
-        connected.macro_steps = macro_steps;
-        (version, snapshot)
-    };
-
-    state
-        .push_log(
-            "info",
-            format!(
-                "[BLE] cmd=0x000B / cmd=0x0002 (2768B) 読み込み完了 (CRC={}, cur_slot={})",
-                if snapshot.crc_valid {
-                    "一致"
-                } else {
-                    "不一致"
-                },
-                snapshot.config.cur_slot_raw()
-            ),
-        )
-        .await;
-
-    let guard = state.session.lock().await;
+    let mut guard = state.session.lock().await;
     let connected = guard
-        .as_ref()
-        .ok_or_else(|| "コントローラとの接続が切断されました。".to_string())?;
-    let logs = state.snapshot_logs().await;
-    Ok(build_device_state_dto(
-        &version,
-        &snapshot,
-        &connected.macro_steps,
-        &logs,
-    ))
+        .as_mut()
+        .ok_or_else(|| "コントローラに接続していません。".to_string())?;
+    let version = connected
+        .session
+        .read_version()
+        .await
+        .map_err(|err| format!("バージョン読み込みに失敗しました: {err}"))?;
+    let snapshot = connected
+        .session
+        .read_config_snapshot()
+        .await
+        .map_err(|err| format!("2768 バイト設定の読み込みに失敗しました: {err}"))?;
+    let macro_steps = read_all_non_empty_macros(&connected.session, &snapshot, &state.logs).await;
+    connected.version = Some(version);
+    connected.snapshot = Some(snapshot.clone());
+    connected.macro_steps = macro_steps;
+
+    push_log_to(
+        &state.logs,
+        "info",
+        format!(
+            "[BLE] cmd=0x000B / cmd=0x0002 (2768B) 読み込み完了 (CRC={}, cur_slot={})",
+            if snapshot.crc_valid {
+                "一致"
+            } else {
+                "不一致"
+            },
+            snapshot.config.cur_slot_raw()
+        ),
+    )
+    .await;
+
+    current_device_state_dto(connected, &state.logs).await
 }
 
 /// Enable 20 ms input monitor emission inside the single background loop.
@@ -794,58 +1136,50 @@ pub async fn ble_switch_profile(
     slot: u8,
     state: State<'_, AppState>,
 ) -> Result<DeviceStateDto, String> {
-    ensure_not_recording(&state.recording)?;
-    let _write_guard = WriteGuard::acquire(&state.write_in_progress)?;
+    let _write_guard = WriteGuard::acquire(&state.op_mode)?;
     let target_slot = Slot::try_from(slot)
         .map_err(|_| format!("スロット番号 {} が範囲外です (0..=2)。", slot))?;
 
-    {
-        let mut guard = state.session.lock().await;
-        ensure_not_recording(&state.recording)?;
-        let connected = guard
-            .as_mut()
-            .ok_or_else(|| "コントローラに接続していません。".to_string())?;
-        connected
+    let mut guard = state.session.lock().await;
+    let connected = guard
+        .as_mut()
+        .ok_or_else(|| "コントローラに接続していません。".to_string())?;
+    connected
+        .session
+        .switch_profile(target_slot)
+        .await
+        .map_err(|err| format!("プロファイル切替 (0x0015) に失敗しました: {err}"))?;
+    if connected.version.is_none() {
+        let ver = connected
             .session
-            .switch_profile(target_slot)
+            .read_version()
             .await
-            .map_err(|err| format!("プロファイル切替 (0x0015) に失敗しました: {err}"))?;
-        if connected.version.is_none() {
-            let ver = connected
-                .session
-                .read_version()
-                .await
-                .map_err(|err| format!("バージョン読み込みに失敗しました: {err}"))?;
-            connected.version = Some(ver);
-        }
-        let snapshot = connected
-            .session
-            .read_config_snapshot()
-            .await
-            .map_err(|err| format!("切替後の設定再読み込みに失敗しました: {err}"))?;
-        let had_macros = connected.snapshot.is_some();
-        connected.snapshot = Some(snapshot.clone());
-        if !had_macros {
-            connected.macro_steps =
-                read_all_non_empty_macros(&connected.session, &snapshot, &state.logs).await;
-        }
+            .map_err(|err| format!("バージョン読み込みに失敗しました: {err}"))?;
+        connected.version = Some(ver);
+    }
+    let snapshot = connected
+        .session
+        .read_config_snapshot()
+        .await
+        .map_err(|err| format!("切替後の設定再読み込みに失敗しました: {err}"))?;
+    let had_macros = connected.snapshot.is_some();
+    connected.snapshot = Some(snapshot.clone());
+    if !had_macros {
+        connected.macro_steps =
+            read_all_non_empty_macros(&connected.session, &snapshot, &state.logs).await;
     }
 
-    state
-        .push_log(
-            "info",
-            format!(
-                "[BLE] cmd=0x0015 プロファイルを P{} へ切り替えました",
-                target_slot.number()
-            ),
-        )
-        .await;
+    push_log_to(
+        &state.logs,
+        "info",
+        format!(
+            "[BLE] cmd=0x0015 プロファイルを P{} へ切り替えました",
+            target_slot.number()
+        ),
+    )
+    .await;
 
-    let guard = state.session.lock().await;
-    let connected = guard
-        .as_ref()
-        .ok_or_else(|| "コントローラとの接続が切断されました。".to_string())?;
-    current_device_state_dto(connected, &state).await
+    current_device_state_dto(connected, &state.logs).await
 }
 
 /// Apply typed edits to the 2768-byte configuration block (`0x0001` + Save `0x0006` + read-back).
@@ -855,88 +1189,34 @@ pub async fn ble_write_config(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<DeviceStateDto, String> {
-    ensure_not_recording(&state.recording)?;
-    let _write_guard = WriteGuard::acquire(&state.write_in_progress)?;
+    let _write_guard = WriteGuard::acquire(&state.op_mode)?;
+    let root = backups_root_dir(&app)?;
 
-    let write_summary = {
-        let mut guard = state.session.lock().await;
-        ensure_not_recording(&state.recording)?;
-        let connected = guard
-            .as_mut()
-            .ok_or_else(|| "コントローラに接続していません。".to_string())?;
-
-        ensure_session_auto_backup(&app, connected, &state.logs).await?;
-        let snapshot = connected
-            .snapshot
-            .clone()
-            .ok_or_else(|| "設定スナップショットが未取得です。".to_string())?;
-
-        let (slot, plan) = build_config_write_plan(&snapshot, &req)?;
-        let prepared = plan
-            .prepare(&snapshot)
-            .map_err(|err| format!("設定変更の検証に失敗しました: {err}"))?;
-
-        if prepared.is_noop() {
-            None
-        } else {
-            let outcome = connected
-                .session
-                .write_full_config(&snapshot, &prepared, ConfigWriteTimeouts::default())
-                .await
-                .map_err(|err| format!("設定の書き込みに失敗しました: {err}"))?;
-
-            let new_snapshot = snapshot_from_readback(outcome.read_back);
-            connected.snapshot = Some(new_snapshot);
-            Some((slot.number(), outcome.packets_sent, outcome.changed.len()))
-        }
-    };
-
-    if let Some((slot_num, packets, changed_regions)) = write_summary {
-        state
-            .push_log(
-                "info",
-                format!(
-                    "[BLE] P{slot_num} の 2768B 設定を書き込み・読み戻し検証しました (packets={packets}, regions={changed_regions})"
-                ),
-            )
-            .await;
-    } else {
-        state
-            .push_log(
-                "info",
-                "[BLE] 設定に変更箇所がないため書き込みを省略しました",
-            )
-            .await;
-    }
-
-    let guard = state.session.lock().await;
+    let mut guard = state.session.lock().await;
     let connected = guard
-        .as_ref()
-        .ok_or_else(|| "コントローラとの接続が切断されました。".to_string())?;
-    current_device_state_dto(connected, &state).await
+        .as_mut()
+        .ok_or_else(|| "コントローラに接続していません。".to_string())?;
+    write_config_on_session(connected, &req, Some(&root), &state.logs).await
 }
 
-/// Start 20 ms realtime macro recording inside the single background loop.
+/// Start realtime macro recording inside the single background loop.
 #[tauri::command]
 pub async fn ble_start_macro_recording(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    if state.write_in_progress.load(Ordering::Acquire) {
-        return Err("書き込み処理の実行中はマクロ記録を開始できません。".to_string());
-    }
-    if state.session.lock().await.is_none() {
-        return Err("コントローラに接続していません。".to_string());
-    }
-
     {
+        let guard = state.session.lock().await;
+        if guard.is_none() {
+            return Err("コントローラに接続していません。".to_string());
+        }
+        try_enter_recording(&state.op_mode)?;
         let mut rec = state
             .recorder
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         rec.clear();
     }
-    state.recording.store(true, Ordering::Release);
     state.loop_wake.notify_waiters();
 
     let _ = app.emit(
@@ -953,14 +1233,14 @@ pub async fn ble_start_macro_recording(
     Ok(())
 }
 
-/// Stop 20 ms macro recording, trim idle ends, append a 50 ms neutral release,
+/// Stop macro recording, trim idle ends, append a 50 ms neutral release,
 /// and quantize axes only if the count exceeds 200 steps.
 #[tauri::command]
 pub async fn ble_stop_macro_recording(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RecordedMacroDto, String> {
-    state.recording.store(false, Ordering::Release);
+    leave_recording(&state.op_mode);
     state.loop_wake.notify_waiters();
 
     let finished = {
@@ -1010,89 +1290,14 @@ pub async fn ble_write_macro(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<DeviceStateDto, String> {
-    ensure_not_recording(&state.recording)?;
-    let _write_guard = WriteGuard::acquire(&state.write_in_progress)?;
+    let _write_guard = WriteGuard::acquire(&state.op_mode)?;
+    let root = backups_root_dir(&app)?;
 
-    let slot = Slot::try_from(req.slot)
-        .map_err(|_| format!("スロット番号 {} が範囲外です (0..=2)。", req.slot))?;
-    let macro_idx = MacroIndex::try_from(req.index)
-        .map_err(|_| format!("マクロ番号 {} が範囲外です (0..=3)。", req.index))?;
-    validate_utf16_name(&req.name, "マクロ名")?;
-    let steps = parse_macro_steps_input(&req.steps)?;
-    let trigger = KeyMap::from_bits(req.trigger_bits);
-
-    let (packets_sent, config_crc_valid, readback_len) = {
-        let mut guard = state.session.lock().await;
-        ensure_not_recording(&state.recording)?;
-        let connected = guard
-            .as_mut()
-            .ok_or_else(|| "コントローラに接続していません。".to_string())?;
-
-        ensure_session_auto_backup(&app, connected, &state.logs).await?;
-        let backup = build_macro_backup_from_session(connected, &state.logs).await?;
-
-        let existing = backup.snapshot().config.macro_record(slot, macro_idx);
-        if is_skipped_steps(existing.max_steps) {
-            return Err(format!(
-                "P{} M{} は空枠 (max_steps={}) のため新規作成は未対応です。既存のマクロ枠を選択してください。",
-                slot.number(),
-                macro_idx.index() + 1,
-                existing.max_steps
-            ));
-        }
-
-        if trigger != existing.key_map && !trigger.is_single_documented() {
-            return Err(format!(
-                "起動ボタン 0x{:08X} はサポートされていない KeyMap 値です。",
-                trigger.bits()
-            ));
-        }
-
-        let plan = MacroWritePlan::new(steps)
-            .with_name(req.name.clone())
-            .with_key_map(trigger)
-            .with_cycles_num(req.cycles_num)
-            .with_interval_ms(req.interval_ms)
-            .with_save_transport(SaveTransport::Ble);
-
-        let outcome = connected
-            .session
-            .write_macro(&backup, slot, macro_idx, &plan)
-            .await
-            .map_err(|err| format!("マクロ書き込みに失敗しました: {err}"))?;
-
-        let step_count = outcome.readback.steps().len();
-        connected.macro_steps[slot.index()][macro_idx.index()] = outcome.readback.steps().to_vec();
-        if let Some(snap) = connected.snapshot.as_mut() {
-            let mut macro_slot = snap.config.macro_slot(slot);
-            macro_slot.flag = outcome.flag;
-            macro_slot.total_cnt = outcome.total_cnt;
-            macro_slot.records[macro_idx.index()] = outcome.record;
-            snap.config.set_macro_slot(slot, &macro_slot);
-        }
-
-        (outcome.packets_sent, outcome.config_crc_valid, step_count)
-    };
-
-    // 216 B partial header write does not recompute the 2768 B CRC on device;
-    // record `config_crc_valid` to the internal log only without warning the UI.
-    state
-        .push_log(
-            "info",
-            format!(
-                "[BLE] P{} M{} マクロを書き込み・読み戻し検証しました (steps={readback_len}, packets={packets_sent}, config_crc={})",
-                slot.number(),
-                macro_idx.index() + 1,
-                if config_crc_valid { "valid" } else { "invalid (216B partial)" }
-            ),
-        )
-        .await;
-
-    let guard = state.session.lock().await;
+    let mut guard = state.session.lock().await;
     let connected = guard
-        .as_ref()
-        .ok_or_else(|| "コントローラとの接続が切断されました。".to_string())?;
-    current_device_state_dto(connected, &state).await
+        .as_mut()
+        .ok_or_else(|| "コントローラに接続していません。".to_string())?;
+    write_macro_on_session(connected, &req, Some(&root), &state.logs).await
 }
 
 /// List automatic backups saved under `<app_data_dir>/backups/`.
@@ -1110,103 +1315,16 @@ pub async fn ble_restore_backup(
     state: State<'_, AppState>,
 ) -> Result<DeviceStateDto, String> {
     validate_backup_id(&backup_id)?;
-    ensure_not_recording(&state.recording)?;
-    let _write_guard = WriteGuard::acquire(&state.write_in_progress)?;
+    let _write_guard = WriteGuard::acquire(&state.op_mode)?;
 
     let root = backups_root_dir(&app)?;
     let loaded = load_backup(&root, &backup_id)?;
 
-    let restored_macros = {
-        let mut guard = state.session.lock().await;
-        ensure_not_recording(&state.recording)?;
-        let connected = guard
-            .as_mut()
-            .ok_or_else(|| "コントローラに接続していません。".to_string())?;
-
-        ensure_session_auto_backup(&app, connected, &state.logs).await?;
-        let current_snapshot = connected
-            .snapshot
-            .clone()
-            .ok_or_else(|| "設定スナップショットが未取得です。".to_string())?;
-
-        let prepared = PreparedConfigWrite::from_buffer(&current_snapshot, loaded.config.clone())
-            .map_err(|err| format!("バックアップ設定の検証に失敗しました: {err}"))?;
-        if !prepared.is_noop() {
-            let outcome = connected
-                .session
-                .write_full_config(&current_snapshot, &prepared, ConfigWriteTimeouts::default())
-                .await
-                .map_err(|err| format!("2768B 設定の復元に失敗しました: {err}"))?;
-            connected.snapshot = Some(snapshot_from_readback(outcome.read_back));
-        }
-
-        let mut restored_count = 0usize;
-        if let Some(manifest) = &loaded.manifest {
-            for item in &manifest.macros {
-                if item.steps.is_empty() {
-                    continue;
-                }
-                let Ok(slot) = Slot::try_from(item.slot) else {
-                    continue;
-                };
-                let Ok(index) = MacroIndex::try_from(item.index) else {
-                    continue;
-                };
-                let snap = connected.snapshot.as_ref().expect("snapshot populated");
-                if is_skipped_steps(snap.config.macro_record(slot, index).max_steps) {
-                    continue;
-                }
-                if connected.macro_steps[slot.index()][index.index()] == item.steps {
-                    continue;
-                }
-                let backup = build_macro_backup_from_session(connected, &state.logs).await?;
-                let plan = MacroWritePlan::new(item.steps.clone())
-                    .with_name(item.name.clone())
-                    .with_key_map(KeyMap::from_bits(item.trigger_bits))
-                    .with_cycles_num(item.cycles_num)
-                    .with_interval_ms(item.interval_ms)
-                    .with_save_transport(SaveTransport::Ble);
-                let outcome = connected
-                    .session
-                    .write_macro(&backup, slot, index, &plan)
-                    .await
-                    .map_err(|err| {
-                        format!(
-                            "マクロ P{} M{} の復元に失敗しました: {err}",
-                            slot.number(),
-                            index.index() + 1
-                        )
-                    })?;
-                connected.macro_steps[slot.index()][index.index()] =
-                    outcome.readback.steps().to_vec();
-                if let Some(s) = connected.snapshot.as_mut() {
-                    let mut ms = s.config.macro_slot(slot);
-                    ms.flag = outcome.flag;
-                    ms.total_cnt = outcome.total_cnt;
-                    ms.records[index.index()] = outcome.record;
-                    s.config.set_macro_slot(slot, &ms);
-                }
-                restored_count += 1;
-            }
-        }
-        restored_count
-    };
-
-    state
-        .push_log(
-            "info",
-            format!(
-                "[Backup] バックアップ {} をコントローラへ復元しました (マクロ {} 件復元)",
-                loaded.backup_id, restored_macros
-            ),
-        )
-        .await;
-
-    let guard = state.session.lock().await;
+    let mut guard = state.session.lock().await;
     let connected = guard
-        .as_ref()
-        .ok_or_else(|| "コントローラとの接続が切断されました。".to_string())?;
-    current_device_state_dto(connected, &state).await
+        .as_mut()
+        .ok_or_else(|| "コントローラに接続していません。".to_string())?;
+    restore_backup_on_session(connected, &loaded, Some(&root), &state.logs).await
 }
 
 /// Parse JSON, TOML, or `PADBENCH-M1:` share text into a [`MacroImportDto`].
@@ -1224,24 +1342,159 @@ pub fn macro_export_format(req: MacroExportRequestDto) -> Result<String, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
-    #[test]
-    fn write_guard_prevents_double_submission_until_dropped() {
-        let flag = AtomicBool::new(false);
-        let guard = WriteGuard::acquire(&flag).expect("first acquire succeeds");
-        assert!(WriteGuard::acquire(&flag).is_err());
-        drop(guard);
-        assert!(WriteGuard::acquire(&flag).is_ok());
+    use eightbitdo_core::MockTransport;
+    use eightbitdo_protocol::commands::cmd;
+    use eightbitdo_protocol::config_bt2::{
+        macro_slot_offset, GamepadMode, MacroRecord, MacroSlot, MapKeyRecord, CONFIG_SIZE,
+        MACRO_SLOT_SIZE,
+    };
+    use eightbitdo_protocol::crc::packet_crc16;
+    use eightbitdo_protocol::header::CustomHeader;
+    use eightbitdo_protocol::macro_data::{encode_macro_steps, MACRO_STEP_SIZE};
+
+    use crate::dto::{ButtonMappingEditDto, MacroStepInputDto};
+
+    fn make_ack_header(req_cmd: u16, req_subcmd: u16) -> CustomHeader {
+        CustomHeader {
+            cmd: cmd::RESPONSE,
+            subcmd: req_cmd,
+            chunk_len: 0,
+            crc16: 0,
+            total_len: u32::from(req_subcmd),
+            offset: 0,
+        }
+    }
+
+    fn queue_config_readback(transport: &MockTransport, config: &Bt2Config) {
+        let bytes = config.as_bytes();
+        let chunk_size = 142usize;
+        for (idx, chunk) in bytes.chunks(chunk_size).enumerate() {
+            let offset = (idx * chunk_size) as u32;
+            let header = CustomHeader {
+                cmd: cmd::RESPONSE,
+                subcmd: cmd::READ_CONFIG,
+                chunk_len: chunk.len() as u16,
+                crc16: packet_crc16(chunk),
+                total_len: CONFIG_SIZE as u32,
+                offset,
+            };
+            transport.push_response(&header, chunk);
+        }
+    }
+
+    fn queue_macro_readback(
+        transport: &MockTransport,
+        slot: Slot,
+        macro_idx: MacroIndex,
+        steps: &[MacroStep],
+    ) {
+        let raw_all = encode_macro_steps(steps).expect("encode steps");
+        let len = steps.len() * MACRO_STEP_SIZE;
+        let payload = &raw_all[..len];
+        let header = CustomHeader {
+            cmd: cmd::RESPONSE,
+            subcmd: cmd::READ_MACRO,
+            chunk_len: len as u16,
+            crc16: packet_crc16(payload),
+            total_len: len as u32,
+            offset: macro_idx.sector_offset(),
+        };
+        let _ = slot;
+        transport.push_response(&header, payload);
+    }
+
+    fn sample_config_with_m1(
+        profile_name: &str,
+        macro_name: &str,
+        steps: &[MacroStep],
+    ) -> Bt2Config {
+        let mut config = Bt2Config::zeroed();
+        config.set_slot_flag(Slot::S1, 0x2020_0911);
+        config.set_gamepad_mode(GamepadMode::Switch);
+        config.set_cur_slot(Some(Slot::S1));
+        config.set_profile_name(Slot::S1, profile_name).unwrap();
+        let mut map = MapKeyRecord::identity();
+        map.flag = 0x2020_0911;
+        config.set_map_key(Slot::S1, &map);
+
+        let mut mrec = MacroRecord {
+            max_steps: steps.len() as u16,
+            key_map: KeyMap::P1,
+            cycles_num: 1,
+            interval_ms: 20,
+            ..MacroRecord::default()
+        };
+        mrec.set_name(macro_name).unwrap();
+        let mut mslot = MacroSlot {
+            flag: 1,
+            total_cnt: 1,
+            ..MacroSlot::default()
+        };
+        mslot.records[0] = mrec;
+        config.set_macro_slot(Slot::S1, &mslot);
+        config.recompute_crc();
+        config
+    }
+
+    fn make_step(key: KeyMap, ms: u16) -> MacroStep {
+        MacroStep {
+            ms_times: ms,
+            keys: (key.bits() & 0xFFFF) as u16,
+            ..MacroStep::neutral(ms)
+        }
     }
 
     #[test]
-    fn recording_guard_blocks_writes_while_recording() {
-        let recording = AtomicBool::new(false);
-        assert!(ensure_not_recording(&recording).is_ok());
-        recording.store(true, Ordering::Release);
-        assert!(ensure_not_recording(&recording).is_err());
-        recording.store(false, Ordering::Release);
-        assert!(ensure_not_recording(&recording).is_ok());
+    fn op_mode_guard_prevents_concurrent_write_and_recording() {
+        let op_mode = AtomicU8::new(OP_IDLE);
+
+        let guard = WriteGuard::acquire(&op_mode).expect("first write acquires");
+        assert!(WriteGuard::acquire(&op_mode).is_err());
+        assert!(try_enter_recording(&op_mode).is_err());
+        // Stopping recording while writing must NOT clear OP_WRITING.
+        assert!(!leave_recording(&op_mode));
+        assert_eq!(op_mode.load(Ordering::Acquire), OP_WRITING);
+        drop(guard);
+
+        assert!(try_enter_recording(&op_mode).is_ok());
+        assert!(try_enter_recording(&op_mode).is_err());
+        assert!(WriteGuard::acquire(&op_mode).is_err());
+        assert!(leave_recording(&op_mode));
+        assert!(WriteGuard::acquire(&op_mode).is_ok());
+    }
+
+    #[test]
+    fn op_mode_multithreaded_race_grants_mutual_exclusion() {
+        let op_mode = Arc::new(AtomicU8::new(OP_IDLE));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let mode = Arc::clone(&op_mode);
+            let win = Arc::clone(&winners);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                if i % 2 == 0 {
+                    if let Ok(_g) = WriteGuard::acquire(&mode) {
+                        win.fetch_add(1, Ordering::AcqRel);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                } else if try_enter_recording(&mode).is_ok() {
+                    win.fetch_add(1, Ordering::AcqRel);
+                    std::thread::sleep(Duration::from_millis(5));
+                    let _ = leave_recording(&mode);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(winners.load(Ordering::Acquire), 1);
+        assert_eq!(op_mode.load(Ordering::Acquire), OP_IDLE);
     }
 
     #[test]
@@ -1259,5 +1512,307 @@ mod tests {
     fn macro_commands_roundtrip_and_reject_traversal_ids() {
         assert!(validate_backup_id("../secret").is_err());
         assert!(validate_backup_id("20261129-120000").is_ok());
+    }
+
+    fn run_async<F: std::future::Future<Output = ()>>(future: F) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio current-thread runtime")
+            .block_on(future);
+    }
+
+    #[test]
+    fn mock_write_config_updates_snapshot_and_dto() {
+        run_async(async {
+            let m1_steps = vec![make_step(KeyMap::A, 30), make_step(KeyMap::NONE, 50)];
+            let initial_cfg = sample_config_with_m1("Before", "M1", &m1_steps);
+            let initial_snap = snapshot_from_readback(initial_cfg.clone());
+
+            let req = ConfigWriteRequestDto {
+                slot: 0,
+                profile_name: Some("After".to_string()),
+                gamepad_mode: None,
+                button_mappings: Some(vec![ButtonMappingEditDto {
+                    index: 0,
+                    target_bits: KeyMap::B.bits(),
+                }]),
+                sticks: None,
+                triggers: None,
+                special_bits: None,
+                rumble: None,
+                led: None,
+            };
+            let (_, plan) = build_config_write_plan(&initial_snap, &req).unwrap();
+            let expected_cfg = plan.prepare(&initial_snap).unwrap().expected().clone();
+
+            let transport = MockTransport::with_mtu(200);
+            // 2768B / 74B = 38 write ACKs + 1 Save ACK + 20 read-back chunks
+            for _ in 0..CONFIG_SIZE.div_ceil(74) {
+                transport.push_response(&make_ack_header(cmd::WRITE_CONFIG, 0), &[]);
+            }
+            transport.push_response(
+                &make_ack_header(cmd::SAVE, SaveTransport::Ble.subcmd()),
+                &[],
+            );
+            queue_config_readback(&transport, &expected_cfg);
+
+            let mut macro_steps: [[Vec<MacroStep>; MACROS_PER_SLOT]; 3] = Default::default();
+            macro_steps[0][0] = m1_steps;
+
+            let mut connected = ConnectedSession {
+                session: Session::new(transport),
+                info: ConnectionInfo {
+                    name: "80ND".to_string(),
+                    address: "AA:BB:CC:DD:EE:01".to_string(),
+                    mtu: 200,
+                },
+                version: Some(VersionInfo {
+                    raw: vec![0xC9, 0, 0, 0],
+                    text: String::new(),
+                }),
+                snapshot: Some(initial_snap),
+                macro_steps,
+                session_backed_up: true,
+            };
+            let logs = Mutex::new(VecDeque::new());
+
+            let dto = write_config_on_session(&mut connected, &req, None, &logs)
+                .await
+                .expect("write_config succeeds");
+            assert_eq!(dto.slots[0].name, "After");
+            assert_eq!(dto.slots[0].button_mappings[0].target_name, "B");
+            assert_eq!(
+                connected
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .config
+                    .profile_name(Slot::S1),
+                "After"
+            );
+        });
+    }
+
+    #[test]
+    fn mock_write_macro_updates_cache_and_snapshot_crc_status() {
+        run_async(async {
+            let old_steps = vec![make_step(KeyMap::A, 30), make_step(KeyMap::NONE, 50)];
+            let new_steps = vec![
+                make_step(KeyMap::B, 25),
+                make_step(KeyMap::X, 40),
+                make_step(KeyMap::NONE, 50),
+            ];
+            let initial_cfg = sample_config_with_m1("Action", "OldM1", &old_steps);
+            let initial_snap = snapshot_from_readback(initial_cfg.clone());
+            let after_cfg = sample_config_with_m1("Action", "NewM1", &new_steps);
+
+            let transport = MockTransport::with_mtu(200);
+            // Header 216B at chunk 142 => 2 packets + Header Save + Erase + Write(30B aligned 32B => 1 pkt) + Final Save
+            for _ in 0..MACRO_SLOT_SIZE.div_ceil(142) {
+                transport.push_response(&make_ack_header(cmd::WRITE_CONFIG, 0), &[]);
+            }
+            transport.push_response(
+                &make_ack_header(cmd::SAVE, SaveTransport::Ble.subcmd()),
+                &[],
+            );
+            transport.push_response(&make_ack_header(cmd::ERASE_MACRO, 0), &[]);
+            transport.push_response(&make_ack_header(cmd::WRITE_MACRO, 0), &[]);
+            transport.push_response(
+                &make_ack_header(cmd::SAVE, SaveTransport::Ble.subcmd()),
+                &[],
+            );
+            queue_config_readback(&transport, &after_cfg);
+            queue_macro_readback(&transport, Slot::S1, MacroIndex::M1, &new_steps);
+
+            let mut macro_steps: [[Vec<MacroStep>; MACROS_PER_SLOT]; 3] = Default::default();
+            macro_steps[0][0] = old_steps;
+            let mut connected = ConnectedSession {
+                session: Session::new(transport),
+                info: ConnectionInfo {
+                    name: "80ND".to_string(),
+                    address: "AA:BB:CC:DD:EE:01".to_string(),
+                    mtu: 200,
+                },
+                version: Some(VersionInfo {
+                    raw: vec![0xC9, 0, 0, 0],
+                    text: String::new(),
+                }),
+                snapshot: Some(initial_snap),
+                macro_steps,
+                session_backed_up: true,
+            };
+            let logs = Mutex::new(VecDeque::new());
+
+            let req = MacroWriteRequestDto {
+                slot: 0,
+                index: 0,
+                name: "NewM1".to_string(),
+                trigger_bits: KeyMap::P1.bits(),
+                cycles_num: 1,
+                interval_ms: 20,
+                steps: vec![
+                    MacroStepInputDto {
+                        ms_times: 25,
+                        keys_bits: None,
+                        key_names: Some(vec!["B".to_string()]),
+                        left_x: 127,
+                        left_y: 127,
+                        right_x: 127,
+                        right_y: 127,
+                        lt_value: 0,
+                        rt_value: 0,
+                    },
+                    MacroStepInputDto {
+                        ms_times: 40,
+                        keys_bits: None,
+                        key_names: Some(vec!["X".to_string()]),
+                        left_x: 127,
+                        left_y: 127,
+                        right_x: 127,
+                        right_y: 127,
+                        lt_value: 0,
+                        rt_value: 0,
+                    },
+                    MacroStepInputDto {
+                        ms_times: 50,
+                        keys_bits: Some(0),
+                        key_names: None,
+                        left_x: 127,
+                        left_y: 127,
+                        right_x: 127,
+                        right_y: 127,
+                        lt_value: 0,
+                        rt_value: 0,
+                    },
+                ],
+            };
+
+            let dto = write_macro_on_session(&mut connected, &req, None, &logs)
+                .await
+                .expect("write_macro succeeds");
+            assert_eq!(dto.slots[0].macros[0].name, "NewM1");
+            assert_eq!(dto.slots[0].macros[0].steps.len(), 3);
+            assert_eq!(connected.macro_steps[0][0], new_steps);
+            // Verify snapshot's macro header and crc_valid stayed synchronized with outcome.
+            let snap = connected.snapshot.as_ref().unwrap();
+            assert_eq!(
+                snap.config.macro_record(Slot::S1, MacroIndex::M1).max_steps,
+                3
+            );
+            assert_eq!(dto.config.crc_valid, snap.crc_valid);
+        });
+    }
+
+    #[test]
+    fn mock_restore_backup_with_different_max_steps_avoids_stale_cache_and_read_macro() {
+        run_async(async {
+            // Backup has 2 steps in P1 M1, while current device has 4 steps in P1 M1.
+            let backup_steps = vec![make_step(KeyMap::A, 30), make_step(KeyMap::NONE, 50)];
+            let current_steps = vec![
+                make_step(KeyMap::B, 20),
+                make_step(KeyMap::X, 20),
+                make_step(KeyMap::Y, 20),
+                make_step(KeyMap::NONE, 50),
+            ];
+
+            let backup_cfg = sample_config_with_m1("BackedUp", "OrigM1", &backup_steps);
+            let current_cfg = sample_config_with_m1("Modified", "NewM1", &current_steps);
+            let backup_snap = snapshot_from_readback(backup_cfg.clone());
+            let current_snap = snapshot_from_readback(current_cfg.clone());
+
+            // Write a real backup directory to temp and load it via load_backup.
+            let temp_dir = std::env::temp_dir()
+                .join(format!("padbench-ble-restore-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            let mut backup_macro_arr: [[Vec<MacroStep>; MACROS_PER_SLOT]; 3] = Default::default();
+            backup_macro_arr[0][0] = backup_steps.clone();
+            let entry =
+                write_auto_backup(&temp_dir, None, &backup_snap, &backup_macro_arr).unwrap();
+            let loaded = load_backup(&temp_dir, &entry.backup_id).unwrap();
+
+            let prepared =
+                PreparedConfigWrite::from_buffer(&current_snap, loaded.config.clone()).unwrap();
+            let expected_after_config = prepared.expected().clone();
+
+            // After write_macro_slot, the macro slot header matches loaded.config's S1 header.
+            let mut after_macro_cfg = expected_after_config.clone();
+            let slot_off = macro_slot_offset(Slot::S1);
+            after_macro_cfg.as_mut_bytes()[slot_off..slot_off + MACRO_SLOT_SIZE]
+                .copy_from_slice(&loaded.config.as_bytes()[slot_off..slot_off + MACRO_SLOT_SIZE]);
+
+            let transport = MockTransport::with_mtu(200);
+            // 1. write_full_config: 38 writes + 1 Save + 20 read-back chunks
+            for _ in 0..CONFIG_SIZE.div_ceil(74) {
+                transport.push_response(&make_ack_header(cmd::WRITE_CONFIG, 0), &[]);
+            }
+            transport.push_response(
+                &make_ack_header(cmd::SAVE, SaveTransport::Ble.subcmd()),
+                &[],
+            );
+            queue_config_readback(&transport, &expected_after_config);
+
+            // 2. write_macro_slot (S1 M1): 2 header chunks + Save + Erase + 1 write chunk + Final Save
+            //    + config header verify + macro read-back (2 steps).
+            for _ in 0..MACRO_SLOT_SIZE.div_ceil(142) {
+                transport.push_response(&make_ack_header(cmd::WRITE_CONFIG, 0), &[]);
+            }
+            transport.push_response(
+                &make_ack_header(cmd::SAVE, SaveTransport::Ble.subcmd()),
+                &[],
+            );
+            transport.push_response(&make_ack_header(cmd::ERASE_MACRO, 0), &[]);
+            transport.push_response(&make_ack_header(cmd::WRITE_MACRO, 0), &[]);
+            transport.push_response(
+                &make_ack_header(cmd::SAVE, SaveTransport::Ble.subcmd()),
+                &[],
+            );
+            queue_config_readback(&transport, &after_macro_cfg);
+            queue_macro_readback(&transport, Slot::S1, MacroIndex::M1, &backup_steps);
+
+            let mut stale_macro_steps: [[Vec<MacroStep>; MACROS_PER_SLOT]; 3] = Default::default();
+            stale_macro_steps[0][0] = current_steps;
+            let mut connected = ConnectedSession {
+                session: Session::new(transport),
+                info: ConnectionInfo {
+                    name: "80ND".to_string(),
+                    address: "AA:BB:CC:DD:EE:01".to_string(),
+                    mtu: 200,
+                },
+                version: Some(VersionInfo {
+                    raw: vec![0xC9, 0, 0, 0],
+                    text: String::new(),
+                }),
+                snapshot: Some(current_snap),
+                macro_steps: stale_macro_steps,
+                session_backed_up: true,
+            };
+            let logs = Mutex::new(VecDeque::new());
+
+            let dto = restore_backup_on_session(&mut connected, &loaded, None, &logs)
+                .await
+                .expect("restore_backup succeeds across differing max_steps");
+
+            assert_eq!(dto.slots[0].name, "BackedUp");
+            assert_eq!(dto.slots[0].macros[0].name, "OrigM1");
+            assert_eq!(dto.slots[0].macros[0].steps.len(), 2);
+            assert_eq!(connected.macro_steps[0][0], backup_steps);
+
+            // Confirm `READ_MACRO` (0x0102) was ONLY sent once (for post-write verification),
+            // never prematurely before Erase/Write against stale flash.
+            let read_macro_frames = connected
+                .session
+                .transport()
+                .sent_frames()
+                .into_iter()
+                .filter(|frame| {
+                    frame.len() >= 17
+                        && CustomHeader::parse(&frame[1..]).is_ok_and(|h| h.cmd == cmd::READ_MACRO)
+                })
+                .count();
+            assert_eq!(read_macro_frames, 1);
+
+            let _ = std::fs::remove_dir_all(&temp_dir);
+        });
     }
 }

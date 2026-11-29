@@ -8,7 +8,8 @@ export interface CurrentValuesScreenProps {
   deviceState: DeviceStateDto | null;
   profiles: UiProfile[];
   activeSlotIndex: number;
-  curSlot: number;
+  curSlot: number | null;
+  curSlotRaw?: number;
   readingState: boolean;
   onSelectSlot: (idx: number) => void;
   onReadState: () => void;
@@ -22,6 +23,7 @@ export function CurrentValuesScreen({
   profiles,
   activeSlotIndex,
   curSlot,
+  curSlotRaw,
   readingState,
   onSelectSlot,
   onReadState,
@@ -60,6 +62,8 @@ export function CurrentValuesScreen({
   const slot = profiles[activeSlotIndex] ?? profiles[0];
   const dtoSlot = deviceState?.slots[activeSlotIndex];
   const slotFlagsHex = deviceState?.config.slotFlagsHex ?? profiles.map((p) => p.slotFlag);
+  const resolvedCurSlotRaw =
+    curSlotRaw ?? deviceState?.config.curSlotRaw ?? (curSlot !== null ? curSlot : 4);
 
   const summaryRows = [
     {
@@ -77,7 +81,12 @@ export function CurrentValuesScreen({
     {
       key: "curSlot",
       item: "現在のアクティブスロット (+0x12)",
-      value: curSlot === 4 ? "4 (NONE)" : `スロット ${curSlot + 1} (index=${curSlot})`,
+      value:
+        curSlot !== null
+          ? `スロット ${curSlot + 1} (index=${curSlot})`
+          : resolvedCurSlotRaw === 4
+            ? "4 (NONE)"
+            : `不明 (raw=${resolvedCurSlotRaw})`,
       note: "cur_slot",
     },
     {
@@ -160,7 +169,7 @@ export function CurrentValuesScreen({
             const flagHex = slotFlagsHex[idx] ?? p.slotFlag;
             const meta = getSlotFlagMeta(flagHex);
             const selected = idx === activeSlotIndex;
-            const isLoaded = idx === curSlot;
+            const isLoaded = curSlot !== null && idx === curSlot;
             return (
               <button
                 key={p.id}

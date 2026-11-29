@@ -199,4 +199,96 @@ describe("controller helpers", () => {
     expect(exportReq.format).toBe("toml");
     expect(exportReq.steps.length).toBe(edited.macros[0]!.steps.length);
   });
+
+  it("countProfileChanges は macros とローカル専用 slotFlag を除外する", () => {
+    const [p1] = createDemoProfiles();
+    const edited = structuredClone(p1);
+    edited.slotFlag = "0x00000000";
+    edited.macros[0]!.name = "未保存マクロ";
+    edited.macros[0]!.steps.push({
+      ms: 25,
+      keys: ["A"],
+      lx: 127,
+      ly: 127,
+      rx: 127,
+      ry: 127,
+      lt: 0,
+      rt: 0,
+    });
+    expect(countProfileChanges(edited, p1)).toBe(0);
+  });
+
+  it("slotSummaryToUiProfile は fire_ring 時に hotwheel の色を保持し、all 送信は変更セクションのみ載せる", () => {
+    const dto: SlotSummaryDto = {
+      slotIndex: 0,
+      slotNumber: 1,
+      slotFlag: 0x20200911,
+      slotFlagHex: "0x20200911",
+      name: "Fire",
+      mapKeyFlag: 1,
+      buttonMappings: [],
+      sticks: {
+        flag: 0,
+        leftStart: 0,
+        leftEnd: 128,
+        rightStart: 0,
+        rightEnd: 128,
+        invertLx: false,
+        invertLy: false,
+        invertRx: false,
+        invertRy: false,
+        swapSticks: false,
+        swapDpadStick: false,
+        zeroDeadzone: false,
+      },
+      triggers: {
+        flag: 0,
+        leftStart: 0,
+        leftEnd: 255,
+        rightStart: 0,
+        rightEnd: 255,
+        swapLr: false,
+      },
+      specialFlag: 0,
+      specialBits: 0,
+      rumble: {
+        flag: 0,
+        enabled: false,
+        left: 0,
+        right: 0,
+        level: 0,
+        leftLevel: 0,
+        rightLevel: 0,
+      },
+      led: {
+        category: "default",
+        dynamic: { flag: 0, colorHex: "#00D4FF", bgColorHex: "#0055FF" },
+        hotwheel: { flag: 1, colorHex: "#F97316", bgColorHex: "#DC2626", speed: 11 },
+        single: { flag: 0, colorsHex: Array(24).fill("#112233") },
+      },
+      macroSlotFlag: 0,
+      macroTotalCnt: 0,
+      macros: [],
+    };
+
+    const ui = slotSummaryToUiProfile(dto);
+    expect(ui.led.defaultPreset).toBe("fire_ring");
+    expect(ui.led.color).toBe("#F97316");
+    expect(ui.led.bgColor).toBe("#DC2626");
+    expect(ui.led.speed).toBe(11);
+
+    // Changing only the profile name must NOT emit sticks/triggers/rumble/specialBits/led.
+    const nameOnly = structuredClone(ui);
+    nameOnly.name = "Fire2";
+    const reqNameOnly = buildConfigWriteRequest(0, nameOnly, ui, "all");
+    expect(reqNameOnly).toEqual({ slot: 0, profileName: "Fire2" });
+
+    // Changing only a stick toggle must emit specialBits without touching sticks range or led.
+    const toggleOnly = structuredClone(ui);
+    toggleOnly.sticks.invertLX = true;
+    const reqToggleOnly = buildConfigWriteRequest(0, toggleOnly, ui, "all");
+    expect(reqToggleOnly.sticks).toBeUndefined();
+    expect(reqToggleOnly.led).toBeUndefined();
+    expect(reqToggleOnly.specialBits).toBe(0x0000_0001);
+  });
 });

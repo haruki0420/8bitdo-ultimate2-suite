@@ -430,10 +430,25 @@ export function effectiveProfileLed(profile: UiProfile) {
   };
 }
 
+function isLedConfigEqual(a: UiLedConfig, b: UiLedConfig): boolean {
+  return (
+    a.category === b.category &&
+    a.defaultPreset === b.defaultPreset &&
+    a.color === b.color &&
+    a.bgColor === b.bgColor &&
+    a.speed === b.speed &&
+    a.colors24.length === b.colors24.length &&
+    a.colors24.every((c, idx) => c === b.colors24[idx])
+  );
+}
+
+/**
+ * `ble_write_config` でコントローラへ書き込まれる設定項目の差分件数を数える。
+ * ローカル専用の `slotFlag` や、マクロ画面で個別書き込みする `macros` は除外する。
+ */
 export function countProfileChanges(cur: UiProfile, sav: UiProfile): number {
   let count = 0;
   if (cur.name !== sav.name) count += 1;
-  if (cur.slotFlag !== sav.slotFlag) count += 1;
   for (const key of Object.keys(cur.buttons)) {
     if (cur.buttons[key] !== sav.buttons[key]) count += 1;
   }
@@ -446,8 +461,7 @@ export function countProfileChanges(cur: UiProfile, sav: UiProfile): number {
   for (const key of Object.keys(cur.rumble) as Array<keyof UiProfile["rumble"]>) {
     if (cur.rumble[key] !== sav.rumble[key]) count += 1;
   }
-  if (JSON.stringify(cur.led) !== JSON.stringify(sav.led)) count += 1;
-  if (JSON.stringify(cur.macros) !== JSON.stringify(sav.macros)) count += 1;
+  if (!isLedConfigEqual(cur.led, sav.led)) count += 1;
   return count;
 }
 
@@ -514,8 +528,14 @@ export function slotSummaryToUiProfile(slot: SlotSummaryDto): UiProfile {
       syncLR: true,
       selectedLedIndices: [0],
       colors24,
-      color: slot.led.dynamic.colorHex || RGB_PREVIEW_COLORS.cyan,
-      bgColor: slot.led.dynamic.bgColorHex || RGB_PREVIEW_COLORS.cobalt,
+      color:
+        defaultPreset === "fire_ring"
+          ? slot.led.hotwheel.colorHex || RGB_PREVIEW_COLORS.coral
+          : slot.led.dynamic.colorHex || RGB_PREVIEW_COLORS.cyan,
+      bgColor:
+        defaultPreset === "fire_ring"
+          ? slot.led.hotwheel.bgColorHex || RGB_PREVIEW_COLORS.red
+          : slot.led.dynamic.bgColorHex || RGB_PREVIEW_COLORS.cobalt,
       speed: slot.led.hotwheel.speed,
     },
     macros: slot.macros.map((m) => ({
@@ -544,7 +564,7 @@ export function slotSummaryToUiProfile(slot: SlotSummaryDto): UiProfile {
   };
 }
 
-function normalizeWireRole(targetName: string, uiId: string): string {
+export function normalizeWireRole(targetName: string, uiId = ""): string {
   if (targetName === "0xFFFFFFFF") {
     return buttonDef(uiId)?.defaultRole ?? uiId;
   }
@@ -807,36 +827,67 @@ export function buildConfigWriteRequest(
     }
   }
 
-  if (section === "all" || section === "sticks") {
+  const sticksRangeChanged =
+    !savedProfile ||
+    profile.sticks.leftStart !== savedProfile.sticks.leftStart ||
+    profile.sticks.leftEnd !== savedProfile.sticks.leftEnd ||
+    profile.sticks.rightStart !== savedProfile.sticks.rightStart ||
+    profile.sticks.rightEnd !== savedProfile.sticks.rightEnd;
+
+  const triggersRangeChanged =
+    !savedProfile ||
+    profile.triggers.leftStart !== savedProfile.triggers.leftStart ||
+    profile.triggers.leftEnd !== savedProfile.triggers.leftEnd ||
+    profile.triggers.rightStart !== savedProfile.triggers.rightStart ||
+    profile.triggers.rightEnd !== savedProfile.triggers.rightEnd;
+
+  const rumbleChanged =
+    !savedProfile ||
+    profile.rumble.enabled !== savedProfile.rumble.enabled ||
+    profile.rumble.left !== savedProfile.rumble.left ||
+    profile.rumble.right !== savedProfile.rumble.right;
+
+  const specialChanged =
+    !savedProfile || computeSpecialBits(profile) !== computeSpecialBits(savedProfile);
+
+  const ledChanged = !savedProfile || !isLedConfigEqual(profile.led, savedProfile.led);
+
+  if (section === "sticks" || (section === "all" && sticksRangeChanged)) {
     req.sticks = {
       leftStart: profile.sticks.leftStart,
       leftEnd: profile.sticks.leftEnd,
       rightStart: profile.sticks.rightStart,
       rightEnd: profile.sticks.rightEnd,
     };
-    req.specialBits = computeSpecialBits(profile);
   }
 
-  if (section === "all" || section === "triggers") {
+  if (section === "triggers" || (section === "all" && triggersRangeChanged)) {
     req.triggers = {
       leftStart: profile.triggers.leftStart,
       leftEnd: profile.triggers.leftEnd,
       rightStart: profile.triggers.rightStart,
       rightEnd: profile.triggers.rightEnd,
     };
-    req.specialBits = computeSpecialBits(profile);
   }
 
-  if (section === "all" || section === "rumble") {
+  if (section === "rumble" || (section === "all" && rumbleChanged)) {
     req.rumble = {
       enabled: profile.rumble.enabled,
       leftLevel: profile.rumble.left,
       rightLevel: profile.rumble.right,
     };
+  }
+
+  if (
+    section === "sticks" ||
+    section === "triggers" ||
+    section === "rumble" ||
+    (section === "all" && specialChanged)
+  ) {
     req.specialBits = computeSpecialBits(profile);
   }
 
-  if (section === "all" || section === "led") {
+  if (section === "led" || (section === "all" && ledChanged)) {
     req.led = {
       category: profile.led.category,
       defaultPreset: profile.led.defaultPreset,
@@ -848,6 +899,65 @@ export function buildConfigWriteRequest(
   }
 
   return req;
+}
+
+/**
+ * `ble_write_config` 成功後に、書き込んだスロットの対象セクションのみを既存
+ * `UiProfile` へ反映し、未保存の別セクションやマクロ編集を保持する。
+ */
+export function mergeWrittenConfigSection(
+  prev: UiProfile,
+  incoming: UiProfile,
+  section: ConfigWriteSection,
+): UiProfile {
+  if (section === "all") {
+    return {
+      ...incoming,
+      led: {
+        ...incoming.led,
+        syncLR: prev.led.syncLR,
+        selectedLedIndices: [...prev.led.selectedLedIndices],
+        colors24: [...incoming.led.colors24],
+      },
+      macros: prev.macros,
+    };
+  }
+  if (section === "name") {
+    return { ...prev, name: incoming.name };
+  }
+  if (section === "buttons") {
+    return { ...prev, buttons: { ...incoming.buttons } };
+  }
+  if (section === "sticks") {
+    return {
+      ...prev,
+      specialBits: incoming.specialBits,
+      sticks: { ...incoming.sticks },
+    };
+  }
+  if (section === "triggers") {
+    return {
+      ...prev,
+      specialBits: incoming.specialBits,
+      triggers: { ...incoming.triggers },
+    };
+  }
+  if (section === "rumble") {
+    return {
+      ...prev,
+      specialBits: incoming.specialBits,
+      rumble: { ...incoming.rumble },
+    };
+  }
+  return {
+    ...prev,
+    led: {
+      ...incoming.led,
+      syncLR: prev.led.syncLR,
+      selectedLedIndices: [...prev.led.selectedLedIndices],
+      colors24: [...incoming.led.colors24],
+    },
+  };
 }
 
 /** `MacroStepDto` 一覧を UI 用 `UiMacroStep` 一覧へ変換する。 */

@@ -32,6 +32,44 @@ pub const BLE_DISCONNECTED_EVENT: &str = "padbench://ble-disconnected";
 const STICK_CENTER_RAW: f32 = 127.0;
 const STICK_RANGE_RAW: f32 = 127.0;
 
+/// Maximum byte size accepted by `macro_parse_import` (256 KiB).
+pub const MAX_MACRO_IMPORT_BYTES: usize = 256 * 1024;
+
+/// Union of every documented [`SpecialFeature`] bit in `eightbitdo-protocol`.
+const KNOWN_SPECIAL_FEATURE_BITS: u32 = SpecialFeature::LX_FLIP.bits()
+    | SpecialFeature::LY_FLIP.bits()
+    | SpecialFeature::RX_FLIP.bits()
+    | SpecialFeature::RY_FLIP.bits()
+    | SpecialFeature::STICK_SWAP.bits()
+    | SpecialFeature::TRIGGER_SWAP.bits()
+    | SpecialFeature::DPAD_SWAP.bits()
+    | SpecialFeature::RS_TRIGGER_FLIP.bits()
+    | SpecialFeature::MOTION_SENSITIVITY.bits()
+    | SpecialFeature::ZERO_DEADZONE.bits()
+    | SpecialFeature::FOUR_WAY.bits()
+    | SpecialFeature::TRIGGER_VIBRATION.bits()
+    | SpecialFeature::VIBRATION.bits()
+    | SpecialFeature::JOY_SHARE_1.bits()
+    | SpecialFeature::JOY_SHARE_2.bits();
+
+/// Low 16-bit button mask recordable in a 10-byte [`MacroStep`].
+const MACRO_STEP_VALID_KEY_BITS: u32 = KeyMap::START.bits()
+    | KeyMap::L3.bits()
+    | KeyMap::R3.bits()
+    | KeyMap::SELECT.bits()
+    | KeyMap::X.bits()
+    | KeyMap::Y.bits()
+    | KeyMap::RIGHT.bits()
+    | KeyMap::LEFT.bits()
+    | KeyMap::DOWN.bits()
+    | KeyMap::UP.bits()
+    | KeyMap::L1.bits()
+    | KeyMap::R1.bits()
+    | KeyMap::B.bits()
+    | KeyMap::A.bits()
+    | KeyMap::L2.bits()
+    | KeyMap::R2.bits();
+
 /// BLE scan entry returned by `ble_scan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -810,7 +848,7 @@ pub struct ConfigWriteRequestDto {
 pub struct MacroStepInputDto {
     pub ms_times: u16,
     #[serde(default)]
-    pub keys_bits: Option<u16>,
+    pub keys_bits: Option<u32>,
     #[serde(default)]
     pub key_names: Option<Vec<String>>,
     pub left_x: u8,
@@ -915,6 +953,12 @@ pub fn build_config_write_plan(
     }
 
     if let Some(mappings) = &req.button_mappings {
+        if mappings.len() > BUTTON_COUNT {
+            return Err(format!(
+                "ボタンマッピングの指定件数が上限 ({BUTTON_COUNT}) を超えています（{} 件）。",
+                mappings.len()
+            ));
+        }
         for edit in mappings {
             let button = ButtonIndex::from_index(usize::from(edit.index)).ok_or_else(|| {
                 format!("ボタンインデックス {} が範囲外です (0..=21)。", edit.index)
@@ -946,6 +990,11 @@ pub fn build_config_write_plan(
         if sticks.left_end > 128 || sticks.right_end > 128 {
             return Err("スティック外側有効範囲は 0..=128 の範囲で指定してください。".to_string());
         }
+        if sticks.left_start > sticks.left_end || sticks.right_start > sticks.right_end {
+            return Err(
+                "スティックの範囲指定が不正です（開始値は終了値以下にしてください）。".to_string(),
+            );
+        }
         let existing = snapshot.config.joy(slot);
         let flag = if existing.flag == 0 { 1 } else { existing.flag };
         plan.push(ConfigEdit::Joy {
@@ -961,6 +1010,11 @@ pub fn build_config_write_plan(
     }
 
     if let Some(triggers) = &req.triggers {
+        if triggers.left_start > triggers.left_end || triggers.right_start > triggers.right_end {
+            return Err(
+                "トリガーの範囲指定が不正です（開始値は終了値以下にしてください）。".to_string(),
+            );
+        }
         let existing = snapshot.config.trigger(slot);
         let flag = if existing.flag == 0 { 1 } else { existing.flag };
         plan.push(ConfigEdit::Trigger {
@@ -1003,6 +1057,12 @@ pub fn build_config_write_plan(
     }
 
     if let Some(bits) = req.special_bits {
+        let unknown = bits & !KNOWN_SPECIAL_FEATURE_BITS;
+        if unknown != 0 {
+            return Err(format!(
+                "特殊機能ビットマスクに未定義ビットが含まれています: 0x{unknown:08X}"
+            ));
+        }
         let existing = snapshot.config.special(slot);
         let flag = if existing.flag == 0 { 1 } else { existing.flag };
         plan.push(ConfigEdit::Special {
@@ -1130,7 +1190,15 @@ pub fn parse_macro_steps_input(inputs: &[MacroStepInputDto]) -> Result<Vec<Macro
         let keys = if let Some(names) = &item.key_names {
             parse_macro_step_key_names(names)?
         } else {
-            item.keys_bits.unwrap_or(0)
+            let raw_bits = item.keys_bits.unwrap_or(0);
+            let unknown = raw_bits & !MACRO_STEP_VALID_KEY_BITS;
+            if unknown != 0 {
+                return Err(format!(
+                    "ステップ {} の keysBits にプロトコル定義外のビットが含まれています: 0x{unknown:08X}",
+                    idx + 1
+                ));
+            }
+            raw_bits as u16
         };
         out.push(MacroStep {
             ms_times: item.ms_times,
@@ -1216,6 +1284,12 @@ struct UiMacroJson {
 
 /// Parse a macro from JSON (`MacroFile` or UI JSON), TOML (`MacroFile`), or `PADBENCH-M1:` share code.
 pub fn parse_macro_import(raw_text: &str) -> Result<MacroImportDto, String> {
+    if raw_text.len() > MAX_MACRO_IMPORT_BYTES {
+        return Err(format!(
+            "インポートデータが大きすぎます（上限 {} KiB）。",
+            MAX_MACRO_IMPORT_BYTES / 1024
+        ));
+    }
     let trimmed = raw_text.trim();
     if trimmed.is_empty() {
         return Err("インポートするテキストが空です。".to_string());
@@ -1223,6 +1297,12 @@ pub fn parse_macro_import(raw_text: &str) -> Result<MacroImportDto, String> {
 
     let text = if let Some(b64) = trimmed.strip_prefix("PADBENCH-M1:") {
         let bytes = decode_base64(b64.trim())?;
+        if bytes.len() > MAX_MACRO_IMPORT_BYTES {
+            return Err(format!(
+                "デコード後のデータが大きすぎます（上限 {} KiB）。",
+                MAX_MACRO_IMPORT_BYTES / 1024
+            ));
+        }
         String::from_utf8(bytes)
             .map_err(|_| "共有コード内の文字列が有効な UTF-8 ではありません。".to_string())?
     } else {
@@ -1234,6 +1314,10 @@ pub fn parse_macro_import(raw_text: &str) -> Result<MacroImportDto, String> {
     }
 
     if let Ok(ui_json) = serde_json::from_str::<UiMacroJson>(&text) {
+        let name = ui_json
+            .name
+            .unwrap_or_else(|| "取り込んだマクロ".to_string());
+        validate_utf16_name(&name, "マクロ名")?;
         let inputs: Vec<MacroStepInputDto> = ui_json
             .steps
             .into_iter()
@@ -1252,12 +1336,7 @@ pub fn parse_macro_import(raw_text: &str) -> Result<MacroImportDto, String> {
         let steps = parse_macro_steps_input(&inputs)?;
         let trigger = KeyMap::from_bits(ui_json.trigger_bits.unwrap_or(0));
         return Ok(MacroImportDto {
-            name: ui_json
-                .name
-                .unwrap_or_else(|| "取り込んだマクロ".to_string())
-                .chars()
-                .take(16)
-                .collect(),
+            name,
             trigger_bits: trigger.bits(),
             trigger_name: format_key_map(trigger),
             cycles_num: ui_json.cycles.unwrap_or(1),
@@ -1292,12 +1371,7 @@ fn macro_file_to_import_dto(file: MacroFile) -> Result<MacroImportDto, String> {
             ));
         }
     }
-    let name = file
-        .name
-        .unwrap_or_else(|| "取り込んだマクロ".to_string())
-        .chars()
-        .take(16)
-        .collect::<String>();
+    let name = file.name.unwrap_or_else(|| "取り込んだマクロ".to_string());
     validate_utf16_name(&name, "マクロ名")?;
 
     Ok(MacroImportDto {
@@ -1343,13 +1417,15 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err("共有コードの Base64 長さが不正です。".to_string());
     }
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.as_chunks::<4>().0 {
+    let chunks = bytes.as_chunks::<4>().0;
+    let last_idx = chunks.len() - 1;
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
         let mut vals = [0u8; 4];
         let mut pad = 0usize;
         for (i, &b) in chunk.iter().enumerate() {
             if b == b'=' {
-                if i < 2 {
+                if chunk_idx != last_idx || i < 2 {
                     return Err("共有コードの Base64 パディングが不正です。".to_string());
                 }
                 pad += 1;
@@ -1739,5 +1815,123 @@ mod tests {
         gate.requeue_if_empty(InputReport::default(), u64::MAX);
         let (_rep, dropped) = gate.take_ready().unwrap();
         assert_eq!(dropped, u64::MAX);
+    }
+
+    #[test]
+    fn config_write_rejects_unknown_special_bits_inverted_ranges_and_excess_mappings() {
+        let mut config = Bt2Config::zeroed();
+        let crc = config.recompute_crc();
+        let snapshot = ConfigSnapshot {
+            config,
+            stored_crc: crc,
+            computed_crc: crc,
+            crc_valid: true,
+        };
+        let empty_req = ConfigWriteRequestDto {
+            slot: 0,
+            profile_name: None,
+            gamepad_mode: None,
+            button_mappings: None,
+            sticks: None,
+            triggers: None,
+            special_bits: None,
+            rumble: None,
+            led: None,
+        };
+
+        // Undefined SpecialFeature bit (bit 31, bit 5, etc.) must be rejected.
+        for bad_special in [
+            0x8000_0000u32,
+            0x0000_0020u32,
+            0x0000_0040u32,
+            0x0001_0000u32,
+        ] {
+            let mut req = empty_req.clone();
+            req.special_bits = Some(bad_special);
+            assert!(
+                build_config_write_plan(&snapshot, &req).is_err(),
+                "expected rejection for unknown special_bits 0x{bad_special:08X}"
+            );
+        }
+
+        // Stick start > end must be rejected.
+        let mut bad_stick_l = empty_req.clone();
+        bad_stick_l.sticks = Some(StickEditDto {
+            left_start: 80,
+            left_end: 70,
+            right_start: 10,
+            right_end: 120,
+        });
+        assert!(build_config_write_plan(&snapshot, &bad_stick_l).is_err());
+
+        let mut bad_stick_r = empty_req.clone();
+        bad_stick_r.sticks = Some(StickEditDto {
+            left_start: 10,
+            left_end: 120,
+            right_start: 90,
+            right_end: 80,
+        });
+        assert!(build_config_write_plan(&snapshot, &bad_stick_r).is_err());
+
+        // Trigger start > end must be rejected.
+        let mut bad_trig = empty_req.clone();
+        bad_trig.triggers = Some(TriggerEditDto {
+            left_start: 200,
+            left_end: 100,
+            right_start: 0,
+            right_end: 255,
+        });
+        assert!(build_config_write_plan(&snapshot, &bad_trig).is_err());
+
+        // > 22 button mappings must be rejected (DoS cap).
+        let mut too_many = empty_req;
+        too_many.button_mappings = Some(
+            (0..23)
+                .map(|i| ButtonMappingEditDto {
+                    index: (i % BUTTON_COUNT) as u8,
+                    target_bits: KeyMap::A.bits(),
+                })
+                .collect(),
+        );
+        assert!(build_config_write_plan(&snapshot, &too_many).is_err());
+    }
+
+    #[test]
+    fn macro_import_and_steps_enforce_trust_boundaries() {
+        // Unknown upper key bit in keys_bits when key_names is None must be rejected.
+        let bad_step = MacroStepInputDto {
+            ms_times: 20,
+            keys_bits: Some(KeyMap::TURBO.bits()),
+            key_names: None,
+            left_x: 127,
+            left_y: 127,
+            right_x: 127,
+            right_y: 127,
+            lt_value: 0,
+            rt_value: 0,
+        };
+        assert!(parse_macro_steps_input(&[bad_step]).is_err());
+
+        // Over 256 KiB payload must be rejected before parsing.
+        let oversized = " ".repeat(MAX_MACRO_IMPORT_BYTES + 1);
+        assert!(parse_macro_import(&oversized).is_err());
+
+        // UiMacroJson path must enforce validate_utf16_name (NUL and >16 UTF-16 units).
+        let nul_name = r#"{"name":"ab\u0000cd","steps":[{"ms":20,"keys":["A"]}]}"#;
+        assert!(parse_macro_import(nul_name).is_err());
+
+        let long_name = r#"{"name":"12345678901234567","steps":[{"ms":20,"keys":["A"]}]}"#;
+        assert!(parse_macro_import(long_name).is_err());
+
+        // 9 surrogate-pair code points = 18 UTF-16 code units (>16) must be rejected.
+        let surrogate_long = format!(
+            r#"{{"name":"{}","steps":[{{"ms":20,"keys":["A"]}}]}}"#,
+            "😀".repeat(9)
+        );
+        assert!(parse_macro_import(&surrogate_long).is_err());
+
+        // Base64 padding in a non-final chunk must be rejected.
+        assert!(decode_base64("QQ==QQ==").is_err());
+        assert!(parse_macro_import("PADBENCH-M1:QQ==QQ==").is_err());
     }
 }

@@ -1,20 +1,26 @@
 //! Lightweight per-session automatic backup and restore storage.
 //!
 //! Backups are stored under `<app_data_dir>/backups/<timestamp>/` with
-//! `config.bin` (2768 bytes) and `backup.json` (metadata + non-empty macros).
-//! Only the most recent [`MAX_BACKUP_GENERATIONS`] (10) generations are kept.
+//! `config.bin` (2768 bytes) and `backup.json` (metadata, SHA-256 digest, and
+//! non-empty macros). Only the most recent [`MAX_BACKUP_GENERATIONS`] (10)
+//! generations are kept.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fmt::Write as _;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use eightbitdo_core::macro_ops::is_skipped_steps;
 use eightbitdo_core::{ConfigSnapshot, VersionInfo};
-use eightbitdo_protocol::config_bt2::{Bt2Config, MacroIndex, Slot, CONFIG_SIZE, MACROS_PER_SLOT};
-use eightbitdo_protocol::macro_data::MacroStep;
+use eightbitdo_protocol::config_bt2::{
+    Bt2Config, MacroIndex, Slot, CONFIG_SIZE, MACROS_PER_SLOT, OFF_CRC16,
+};
+use eightbitdo_protocol::crc::ansi_crc16_sh;
+use eightbitdo_protocol::macro_data::{MacroStep, MAX_MACRO_STEPS};
 use serde::{Deserialize, Serialize};
 
-use crate::dto::BackupEntryDto;
+use crate::dto::{validate_utf16_name, BackupEntryDto};
 
 /// Maximum number of automatic backup directories retained under `backups/`.
 pub const MAX_BACKUP_GENERATIONS: usize = 10;
@@ -50,6 +56,8 @@ pub struct AutoBackupManifest {
     pub cur_slot: u16,
     pub slot_flags: [u32; 3],
     pub profile_names: [String; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_sha256: Option<String>,
     pub macros: Vec<BackupMacroItem>,
 }
 
@@ -111,14 +119,13 @@ pub fn write_auto_backup(
             format!("{base_stamp}-{attempt}")
         };
         let candidate = backups_root.join(&id);
-        match fs::create_dir(&candidate) {
+        match create_private_dir(&candidate) {
             Ok(()) => {
-                set_private_dir_perms(&candidate);
                 chosen_id = Some(id);
                 target_dir = candidate;
                 break;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(format!(
                     "バックアップディレクトリの作成に失敗しました: {err}"
@@ -157,14 +164,14 @@ fn write_backup_contents(
     macro_steps: &[[Vec<MacroStep>; MACROS_PER_SLOT]; 3],
 ) -> Result<BackupEntryDto, String> {
     let config_bytes = snapshot.config.as_bytes();
-    write_private_file(&dir.join("config.bin"), config_bytes)?;
+    write_private_file(&dir.join("config.bin"), "config.bin", config_bytes)?;
 
     let mut macros = Vec::new();
     for slot in Slot::ALL {
         for macro_idx in MacroIndex::ALL {
             let record = snapshot.config.macro_record(slot, macro_idx);
             let steps = &macro_steps[slot.index()][macro_idx.index()];
-            if record.max_steps == 0 || record.max_steps == u16::MAX || steps.is_empty() {
+            if is_skipped_steps(record.max_steps) || steps.is_empty() {
                 continue;
             }
             macros.push(BackupMacroItem {
@@ -212,12 +219,17 @@ fn write_backup_contents(
         cur_slot: snapshot.config.cur_slot_raw(),
         slot_flags: snapshot.config.slot_flags(),
         profile_names: profile_names.clone(),
+        config_sha256: Some(sha256_hex(config_bytes)),
         macros,
     };
 
     let json = serde_json::to_string_pretty(&manifest)
         .map_err(|err| format!("backup.json のシリアライズに失敗しました: {err}"))?;
-    write_private_file(&dir.join("backup.json"), format!("{json}\n").as_bytes())?;
+    write_private_file(
+        &dir.join("backup.json"),
+        "backup.json",
+        format!("{json}\n").as_bytes(),
+    )?;
 
     let summary = format!(
         "{version_formatted} / P1:{} / マクロ {} 件",
@@ -238,7 +250,7 @@ pub fn list_backups(backups_root: &Path) -> Result<Vec<BackupEntryDto>, String> 
     if !backups_root.exists() {
         return Ok(Vec::new());
     }
-    reject_if_symlink(backups_root)?;
+    reject_if_symlink(backups_root, "バックアップルート")?;
     let entries = fs::read_dir(backups_root)
         .map_err(|err| format!("バックアップ一覧の読み込みに失敗しました: {err}"))?;
 
@@ -266,7 +278,9 @@ pub fn list_backups(backups_root: &Path) -> Result<Vec<BackupEntryDto>, String> 
             continue;
         }
 
-        let manifest = read_manifest_optional(&dir);
+        let Ok(manifest) = read_manifest_optional(&dir) else {
+            continue;
+        };
         let (created_at, macro_count, summary) = match manifest {
             Some(m) => {
                 let sum = format!(
@@ -292,13 +306,17 @@ pub fn list_backups(backups_root: &Path) -> Result<Vec<BackupEntryDto>, String> 
     Ok(out)
 }
 
-/// Load `config.bin` and optional `backup.json` from a validated `backup_id`.
+/// Load and validate `config.bin` and optional `backup.json` from a validated `backup_id`.
+///
+/// Fails closed when `config.bin` fails integrity verification, when `backup.json`
+/// is a symlink / unreadable / malformed, or when manifest macro metadata disagrees
+/// with `config.bin`.
 pub fn load_backup(backups_root: &Path, backup_id: &str) -> Result<LoadedBackup, String> {
     validate_backup_id(backup_id)?;
     if !backups_root.exists() {
         return Err("バックアップディレクトリが見つかりません。".to_string());
     }
-    reject_if_symlink(backups_root)?;
+    reject_if_symlink(backups_root, "バックアップルート")?;
 
     let dir = backups_root.join(backup_id);
     let dir_meta = fs::symlink_metadata(&dir)
@@ -308,13 +326,51 @@ pub fn load_backup(backups_root: &Path, backup_id: &str) -> Result<LoadedBackup,
     }
 
     let config_path = dir.join("config.bin");
-    reject_if_symlink(&config_path)?;
+    let cfg_meta = fs::symlink_metadata(&config_path)
+        .map_err(|err| format!("config.bin の状態確認に失敗しました: {err}"))?;
+    if cfg_meta.file_type().is_symlink() || !cfg_meta.is_file() {
+        return Err(
+            "config.bin が通常ファイルではありません（シンボリックリンク不可）。".to_string(),
+        );
+    }
     let bytes = fs::read(&config_path)
         .map_err(|err| format!("config.bin の読み込みに失敗しました: {err}"))?;
     let config = Bt2Config::from_bytes(&bytes)
         .map_err(|err| format!("config.bin の形式が不正です: {err}"))?;
+    if config.crc16_stored() > u32::from(u16::MAX) {
+        return Err(format!(
+            "config.bin の CRC-16 フィールド上位ビットが不正です (0x{:08X})。",
+            config.crc16_stored()
+        ));
+    }
 
-    let manifest = read_manifest_optional(&dir);
+    let manifest = read_manifest_optional(&dir)?;
+    if let Some(ref m) = manifest {
+        if let Some(ref expected_sha) = m.config_sha256 {
+            let actual_sha = sha256_hex(&bytes);
+            if !expected_sha.eq_ignore_ascii_case(&actual_sha) {
+                return Err(
+                    "バックアップ config.bin の整合性検証 (SHA-256) に失敗しました。破損したバックアップは復元できません。"
+                        .to_string(),
+                );
+            }
+        } else {
+            verify_config_crc(&config)?;
+        }
+        if m.slot_flags != config.slot_flags()
+            || m.gamepad_mode != config.gamepad_mode_raw()
+            || m.cur_slot != config.cur_slot_raw()
+        {
+            return Err(
+                "backup.json と config.bin のヘッダ情報が一致しません。復元を中止しました。"
+                    .to_string(),
+            );
+        }
+        validate_manifest_macros(&config, m)?;
+    } else {
+        verify_config_crc(&config)?;
+    }
+
     Ok(LoadedBackup {
         backup_id: backup_id.to_string(),
         config,
@@ -322,14 +378,152 @@ pub fn load_backup(backups_root: &Path, backup_id: &str) -> Result<LoadedBackup,
     })
 }
 
-fn read_manifest_optional(dir: &Path) -> Option<AutoBackupManifest> {
-    let path = dir.join("backup.json");
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
+/// Verify structural CRC-16 for a `config.bin` that has no SHA-256 manifest digest.
+///
+/// The official `ANSI_CRC_16_sh` routine computes over all 2768 bytes without
+/// zeroing `+0x0C..+0x10`, so a buffer recomputed once from zeroed CRC matches
+/// the zeroed-CRC calculation, whereas a fixed-point buffer matches the in-place
+/// calculation. Real device dumps saved by `write_auto_backup` always carry a
+/// SHA-256 digest in `backup.json` and are verified against that exact digest.
+fn verify_config_crc(config: &Bt2Config) -> Result<(), String> {
+    let stored_raw = config.crc16_stored();
+    if stored_raw > u32::from(u16::MAX) {
+        return Err(format!(
+            "config.bin の CRC-16 フィールドが不正です (0x{stored_raw:08X})。"
+        ));
     }
-    let text = fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&text).ok()
+    let stored = stored_raw as u16;
+    let in_place = ansi_crc16_sh(config.as_bytes());
+    let mut zeroed_buf = *config.as_bytes();
+    zeroed_buf[OFF_CRC16..OFF_CRC16 + 4].fill(0);
+    let zeroed = ansi_crc16_sh(&zeroed_buf);
+
+    if stored != in_place && stored != zeroed {
+        return Err(format!(
+            "config.bin の CRC-16 が一致しません (stored=0x{stored:04X}, computed=0x{in_place:04X} / 0x{zeroed:04X})。破損したバックアップは復元できません。"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that every macro entry in `backup.json` is structurally sound and
+/// matches `config.bin`'s macro records.
+pub fn validate_manifest_macros(
+    config: &Bt2Config,
+    manifest: &AutoBackupManifest,
+) -> Result<(), String> {
+    let mut seen = [[false; MACROS_PER_SLOT]; 3];
+    for item in &manifest.macros {
+        let slot = Slot::try_from(item.slot).map_err(|_| {
+            format!(
+                "backup.json に範囲外のスロット番号が含まれています: {}",
+                item.slot
+            )
+        })?;
+        let index = MacroIndex::try_from(item.index).map_err(|_| {
+            format!(
+                "backup.json に範囲外のマクロ番号が含まれています: {}",
+                item.index
+            )
+        })?;
+        if seen[slot.index()][index.index()] {
+            return Err(format!(
+                "backup.json に P{} M{} の重複マクロエントリが含まれています。",
+                slot.number(),
+                index.index() + 1
+            ));
+        }
+        seen[slot.index()][index.index()] = true;
+
+        validate_utf16_name(&item.name, "バックアップ内マクロ名")?;
+        if item.steps.is_empty() {
+            return Err(format!(
+                "backup.json の P{} M{} のステップ配列が空です。",
+                slot.number(),
+                index.index() + 1
+            ));
+        }
+        if item.steps.len() > MAX_MACRO_STEPS {
+            return Err(format!(
+                "backup.json の P{} M{} のステップ数が上限 ({MAX_MACRO_STEPS}) を超えています。",
+                slot.number(),
+                index.index() + 1
+            ));
+        }
+        if item.steps.iter().any(|s| s.ms_times == 0) {
+            return Err(format!(
+                "backup.json の P{} M{} に時間 0 ms のステップが含まれています。",
+                slot.number(),
+                index.index() + 1
+            ));
+        }
+        if usize::from(item.max_steps) != item.steps.len() {
+            return Err(format!(
+                "backup.json の P{} M{} で maxSteps ({}) とステップ数 ({}) が一致しません。",
+                slot.number(),
+                index.index() + 1,
+                item.max_steps,
+                item.steps.len()
+            ));
+        }
+
+        let record = config.macro_record(slot, index);
+        if is_skipped_steps(record.max_steps) || record.max_steps != item.max_steps {
+            return Err(format!(
+                "backup.json と config.bin で P{} M{} の max_steps が一致しません (manifest={}, config={})。",
+                slot.number(),
+                index.index() + 1,
+                item.max_steps,
+                record.max_steps
+            ));
+        }
+    }
+
+    for slot in Slot::ALL {
+        for index in MacroIndex::ALL {
+            let record = config.macro_record(slot, index);
+            if !is_skipped_steps(record.max_steps) && !seen[slot.index()][index.index()] {
+                return Err(format!(
+                    "config.bin の P{} M{} (max_steps={}) に対応するステップが backup.json に含まれていません。",
+                    slot.number(),
+                    index.index() + 1,
+                    record.max_steps
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Read `backup.json` when present. Returns `Ok(None)` **only** when the file
+/// does not exist (`ErrorKind::NotFound`). Symlinks, unreadable files, malformed
+/// JSON, and unsupported schema versions fail closed with `Err`.
+fn read_manifest_optional(dir: &Path) -> Result<Option<AutoBackupManifest>, String> {
+    let path = dir.join("backup.json");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!("backup.json の状態確認に失敗しました: {err}"));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(
+            "backup.json が通常ファイルではありません（シンボリックリンク不可）。".to_string(),
+        );
+    }
+    let text = fs::read_to_string(&path)
+        .map_err(|err| format!("backup.json の読み込みに失敗しました: {err}"))?;
+    let manifest: AutoBackupManifest = serde_json::from_str(&text)
+        .map_err(|err| format!("backup.json の解析に失敗しました: {err}"))?;
+    if manifest.format != BACKUP_MANIFEST_FORMAT {
+        return Err(format!(
+            "未対応の backup.json フォーマットバージョンです: {}",
+            manifest.format
+        ));
+    }
+    Ok(Some(manifest))
 }
 
 fn prune_old_backups(backups_root: &Path, keep: usize) -> Result<(), String> {
@@ -390,21 +584,36 @@ fn display_slot_name(name: &str, number: u8) -> String {
     }
 }
 
-fn reject_if_symlink(path: &Path) -> Result<(), String> {
+fn reject_if_symlink(path: &Path, label: &str) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
-            return Err(format!(
-                "シンボリックリンクはバックアップ対象にできません: {}",
-                path.display()
-            ));
+            return Err(format!("シンボリックリンクは{label}に使用できません。"));
         }
     }
     Ok(())
 }
 
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 fn ensure_safe_dir(dir: &Path) -> Result<(), String> {
-    reject_if_symlink(dir)?;
-    fs::create_dir_all(dir)
+    reject_if_symlink(dir, "バックアップルート")?;
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
         .map_err(|err| format!("バックアップルートの作成に失敗しました: {err}"))?;
     set_private_dir_perms(dir);
     Ok(())
@@ -420,7 +629,7 @@ fn set_private_dir_perms(dir: &Path) {
     let _ = dir;
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_private_file(path: &Path, label: &str, bytes: &[u8]) -> Result<(), String> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -430,7 +639,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let mut file = options
         .open(path)
-        .map_err(|err| format!("ファイル {} の作成に失敗しました: {err}", path.display()))?;
+        .map_err(|err| format!("ファイル {label} の作成に失敗しました: {err}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -438,12 +647,95 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|err| {
-            format!(
-                "ファイル {} の書き込みに失敗しました: {err}",
-                path.display()
-            )
-        })
+        .map_err(|err| format!("ファイル {label} の書き込みに失敗しました: {err}"))
+}
+
+/// Compute lowercase hex SHA-256 digest (FIPS 180-4) without extra crate dependencies.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        let _ = write!(out, "{word:08x}");
+    }
+    out
 }
 
 /// Convert UNIX epoch seconds into `(YYYYMMDD-HHMMSS, YYYY-MM-DDTHH:MM:SSZ)`
@@ -511,6 +803,18 @@ mod tests {
     }
 
     #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
     fn validates_backup_id_and_rejects_traversal() {
         assert!(validate_backup_id("20261129-120000").is_ok());
         assert!(validate_backup_id("20261129-120000-1").is_ok());
@@ -558,10 +862,111 @@ mod tests {
 
         let loaded = load_backup(&root, &listed[0].backup_id).unwrap();
         assert_eq!(loaded.config.as_bytes(), snap.config.as_bytes());
+        let manifest = loaded.manifest.unwrap();
+        assert_eq!(manifest.version_formatted, "v2.00");
         assert_eq!(
-            loaded.manifest.unwrap().version_formatted,
-            "v2.00".to_string()
+            manifest.config_sha256.as_deref(),
+            Some(sha256_hex(snap.config.as_bytes()).as_str())
         );
+    }
+
+    #[test]
+    fn load_backup_rejects_corrupted_crc_and_tampered_config_bin() {
+        let temp = TempDir::new("corrupt-crc");
+        let root = temp.0.join("backups");
+        let snap = sample_snapshot();
+        let steps: [[Vec<MacroStep>; MACROS_PER_SLOT]; 3] = Default::default();
+        let entry = write_auto_backup(&root, None, &snap, &steps).unwrap();
+        let dir = root.join(&entry.backup_id);
+
+        // Flip a byte inside config.bin -> SHA-256 verification must reject it.
+        let mut tampered = fs::read(dir.join("config.bin")).unwrap();
+        tampered[0x100] ^= 0xFF;
+        fs::write(dir.join("config.bin"), &tampered).unwrap();
+        assert!(load_backup(&root, &entry.backup_id).is_err());
+
+        // Removing backup.json falls back to standalone CRC-16 check -> still rejected.
+        fs::remove_file(dir.join("backup.json")).unwrap();
+        assert!(load_backup(&root, &entry.backup_id).is_err());
+
+        // Writing the valid config.bin without backup.json succeeds.
+        fs::write(dir.join("config.bin"), snap.config.as_bytes()).unwrap();
+        let loaded = load_backup(&root, &entry.backup_id).unwrap();
+        assert!(loaded.manifest.is_none());
+    }
+
+    #[test]
+    fn load_backup_accepts_non_idempotent_device_crc_with_sha256_manifest() {
+        let temp = TempDir::new("device-crc");
+        let root = temp.0.join("backups");
+        let mut config = Bt2Config::zeroed();
+        config.set_profile_name(Slot::S1, "Device").unwrap();
+        // Simulate a real device dump where recompute_crc ran over a non-zero prior CRC.
+        config.as_mut_bytes()[OFF_CRC16..OFF_CRC16 + 4].copy_from_slice(&0x2C55u32.to_le_bytes());
+        let stored_crc = config.recompute_crc();
+        let snap = ConfigSnapshot {
+            config,
+            stored_crc,
+            computed_crc: 0,
+            crc_valid: false,
+        };
+        let steps: [[Vec<MacroStep>; MACROS_PER_SLOT]; 3] = Default::default();
+        let entry = write_auto_backup(&root, None, &snap, &steps).unwrap();
+
+        let loaded = load_backup(&root, &entry.backup_id).unwrap();
+        assert_eq!(loaded.config.as_bytes(), snap.config.as_bytes());
+    }
+
+    #[test]
+    fn load_backup_rejects_corrupted_backup_json() {
+        let temp = TempDir::new("corrupt-json");
+        let root = temp.0.join("backups");
+        let snap = sample_snapshot();
+        let steps: [[Vec<MacroStep>; MACROS_PER_SLOT]; 3] = Default::default();
+        let entry = write_auto_backup(&root, None, &snap, &steps).unwrap();
+        let dir = root.join(&entry.backup_id);
+
+        fs::write(dir.join("backup.json"), "{ invalid json").unwrap();
+        let err = load_backup(&root, &entry.backup_id).unwrap_err();
+        assert!(err.contains("backup.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_backup_rejects_symlinks_without_leaking_full_path() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new("symlinks");
+        let root = temp.0.join("backups");
+        let snap = sample_snapshot();
+        let steps: [[Vec<MacroStep>; MACROS_PER_SLOT]; 3] = Default::default();
+        let entry = write_auto_backup(&root, None, &snap, &steps).unwrap();
+        let dir = root.join(&entry.backup_id);
+
+        // 1. backup.json as symlink must fail closed (not return Ok(None)).
+        let outside_json = temp.0.join("outside.json");
+        fs::write(&outside_json, fs::read(dir.join("backup.json")).unwrap()).unwrap();
+        fs::remove_file(dir.join("backup.json")).unwrap();
+        symlink(&outside_json, dir.join("backup.json")).unwrap();
+        let err = load_backup(&root, &entry.backup_id).unwrap_err();
+        assert!(!err.contains(&temp.0.display().to_string()));
+
+        // 2. config.bin as symlink must be rejected.
+        fs::remove_file(dir.join("backup.json")).unwrap();
+        let outside_cfg = temp.0.join("outside.bin");
+        fs::write(&outside_cfg, snap.config.as_bytes()).unwrap();
+        fs::remove_file(dir.join("config.bin")).unwrap();
+        symlink(&outside_cfg, dir.join("config.bin")).unwrap();
+        let err = load_backup(&root, &entry.backup_id).unwrap_err();
+        assert!(!err.contains(&temp.0.display().to_string()));
+
+        // 3. backup directory itself as symlink must be rejected.
+        let real_dir = temp.0.join("real_backup");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::write(real_dir.join("config.bin"), snap.config.as_bytes()).unwrap();
+        symlink(&real_dir, root.join("linked_backup")).unwrap();
+        let err = load_backup(&root, "linked_backup").unwrap_err();
+        assert!(!err.contains(&temp.0.display().to_string()));
     }
 
     #[test]

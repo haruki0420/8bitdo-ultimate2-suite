@@ -44,7 +44,7 @@ export interface SettingsScreenProps {
   recording?: boolean;
   profiles: UiProfile[];
   activeSlotIndex: number;
-  curSlot: number;
+  curSlot: number | null;
   onSelectSlot: (idx: number) => void;
   onUpdateProfile: (idx: number, updater: (prev: UiProfile) => UiProfile) => void;
   onCycleProfile: () => void;
@@ -101,7 +101,7 @@ export function SettingsScreen({
   if (!profile) return null;
 
   const flagMeta = getSlotFlagMeta(profile.slotFlag);
-  const isCurrentLoaded = curSlot === activeSlotIndex;
+  const isCurrentLoaded = curSlot !== null && curSlot === activeSlotIndex;
   const writeDisabled = (!isDemoPreview && !connected) || recording || writing;
   const writeDisabledReason = !isDemoPreview && !connected
     ? "先にコントローラへ接続してください。"
@@ -136,7 +136,7 @@ export function SettingsScreen({
         {profiles.map((p, idx) => {
           const meta = getSlotFlagMeta(p.slotFlag);
           const selected = idx === activeSlotIndex;
-          const loaded = idx === curSlot;
+          const loaded = curSlot !== null && idx === curSlot;
           return (
             <div
               key={p.id}

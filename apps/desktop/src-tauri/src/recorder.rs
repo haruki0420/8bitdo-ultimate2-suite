@@ -1,10 +1,14 @@
-//! 20 ms realtime macro input recorder with center dead-zone snapping,
-//! consecutive-frame coalescing, idle trimming, and 200-step quantization.
+//! Realtime macro input recorder with wall-clock elapsed timing, center
+//! dead-zone snapping, consecutive-frame coalescing, idle trimming, and
+//! 200-step quantization / fallback compression.
+
+use std::time::{Duration, Instant};
 
 use eightbitdo_protocol::input_report::InputReport;
 use eightbitdo_protocol::macro_data::{MacroStep, AXIS_NEUTRAL, MAX_MACRO_STEPS};
 
-/// Duration represented by one 20 ms polling tick.
+/// Fallback duration used when finalizing an active sample whose injected
+/// timestamp is not earlier than wall-clock `Instant::now()`.
 pub const RECORD_STEP_MS: u16 = 20;
 
 /// Stick center dead-zone radius around `127` (`121..=133 -> 127`).
@@ -24,10 +28,11 @@ pub struct FinishedRecording {
     pub quantized: bool,
 }
 
-/// Stateful 20 ms macro recorder driven by the single BLE polling loop.
+/// Stateful realtime macro recorder driven by the single BLE polling loop.
 #[derive(Debug, Clone, Default)]
 pub struct MacroRecorder {
     steps: Vec<MacroStep>,
+    active: Option<(MacroStep, Instant)>,
 }
 
 impl MacroRecorder {
@@ -38,45 +43,111 @@ impl MacroRecorder {
 
     pub fn clear(&mut self) {
         self.steps.clear();
+        self.active = None;
     }
 
     #[must_use]
     pub fn step_count(&self) -> usize {
-        self.steps.len()
+        match (&self.active, self.steps.last()) {
+            (None, _) => self.steps.len(),
+            (Some((active, _)), Some(last)) if same_input(last, active) => self.steps.len(),
+            (Some(_), _) => self.steps.len() + 1,
+        }
     }
 
     #[must_use]
     pub fn total_ms(&self) -> u32 {
-        self.steps.iter().map(|step| u32::from(step.ms_times)).sum()
+        self.steps.iter().fold(0u32, |acc, step| {
+            acc.saturating_add(u32::from(step.ms_times))
+        })
     }
 
-    /// Push one [`InputReport`] sampled at the 20 ms cadence.
+    /// Push one [`InputReport`] stamped with `Instant::now()`.
     ///
-    /// Returns `true` if a new step was added or an existing step was extended.
+    /// Returns `true` if a new step was added, extended, or armed.
     pub fn push_report(&mut self, report: &InputReport) -> bool {
-        let step = step_from_report(report);
-        if let Some(last) = self.steps.last_mut() {
-            if same_input(last, &step) {
-                if let Some(extended) = last.ms_times.checked_add(RECORD_STEP_MS) {
-                    last.ms_times = extended;
-                    return true;
-                }
-            }
-        }
-        if self.steps.len() >= MAX_BUFFERED_RAW_STEPS {
-            return false;
-        }
-        self.steps.push(step);
-        true
+        self.push_report_at(report, Instant::now())
     }
 
-    /// Trim leading/trailing neutral frames, append a 50 ms neutral release
-    /// step, and quantize axes only when the step count exceeds
-    /// [`MAX_MACRO_STEPS`] (200).
+    /// Push one [`InputReport`] with an explicit timestamp (used directly by
+    /// tests and with `Instant::now()` in production).
+    ///
+    /// The elapsed time between the previous report and `now` (clamped to at
+    /// least `1 ms`, split safely across `u16::MAX` boundaries if a long pause
+    /// occurs) is credited to the previously active input state.
+    pub fn push_report_at(&mut self, report: &InputReport, now: Instant) -> bool {
+        let sample = step_from_report(report);
+        if let Some((prev_step, prev_at)) = self.active.replace((sample, now)) {
+            let dt_ms = duration_ms_clamped(now.saturating_duration_since(prev_at));
+            append_step_duration(&mut self.steps, prev_step, dt_ms)
+        } else {
+            true
+        }
+    }
+
+    /// Finalize recording using `Instant::now()` for the trailing active sample.
     pub fn finish(&mut self) -> FinishedRecording {
+        let now = Instant::now();
+        if let Some((prev_step, prev_at)) = self.active.take() {
+            let dt_ms = match now.checked_duration_since(prev_at) {
+                Some(dur) => duration_ms_clamped(dur),
+                None => u64::from(RECORD_STEP_MS),
+            };
+            let _ = append_step_duration(&mut self.steps, prev_step, dt_ms);
+        }
         let raw = std::mem::take(&mut self.steps);
         finalize_recorded_steps(raw)
     }
+
+    /// Finalize recording with an explicit stop timestamp (deterministic for tests).
+    pub fn finish_at(&mut self, now: Instant) -> FinishedRecording {
+        if let Some((prev_step, prev_at)) = self.active.take() {
+            let dt_ms = duration_ms_clamped(now.saturating_duration_since(prev_at));
+            let _ = append_step_duration(&mut self.steps, prev_step, dt_ms);
+        }
+        let raw = std::mem::take(&mut self.steps);
+        finalize_recorded_steps(raw)
+    }
+}
+
+fn duration_ms_clamped(dur: Duration) -> u64 {
+    let millis = dur.as_millis();
+    millis.clamp(1, u128::from(u32::MAX)) as u64
+}
+
+fn append_step_duration(
+    steps: &mut Vec<MacroStep>,
+    template: MacroStep,
+    mut remaining_ms: u64,
+) -> bool {
+    let mut modified = false;
+    while remaining_ms > 0 {
+        if let Some(last) = steps.last_mut() {
+            if same_input(last, &template) {
+                let headroom = u64::from(u16::MAX - last.ms_times);
+                if headroom > 0 {
+                    let add = remaining_ms.min(headroom) as u16;
+                    if let Some(extended) = last.ms_times.checked_add(add) {
+                        last.ms_times = extended;
+                        remaining_ms -= u64::from(add);
+                        modified = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        if steps.len() >= MAX_BUFFERED_RAW_STEPS {
+            return modified;
+        }
+        let chunk = remaining_ms.min(u64::from(u16::MAX)) as u16;
+        steps.push(MacroStep {
+            ms_times: chunk,
+            ..template
+        });
+        remaining_ms -= u64::from(chunk);
+        modified = true;
+    }
+    modified
 }
 
 /// Snap stick axis values within [`STICK_DEADZONE_RADIUS`] of `127` to `127`.
@@ -89,7 +160,7 @@ pub fn snap_stick_center(raw: u8) -> u8 {
     }
 }
 
-/// Convert one [`InputReport`] into a 20 ms [`MacroStep`] with dead-zone snap.
+/// Convert one [`InputReport`] into a [`MacroStep`] with dead-zone snap.
 #[must_use]
 pub fn step_from_report(report: &InputReport) -> MacroStep {
     MacroStep {
@@ -231,7 +302,9 @@ pub fn finalize_recorded_steps(raw: Vec<MacroStep>) -> FinishedRecording {
         steps.push(trailing);
     }
 
-    let total_ms = steps.iter().map(|s| u32::from(s.ms_times)).sum();
+    let total_ms = steps
+        .iter()
+        .fold(0u32, |acc, s| acc.saturating_add(u32::from(s.ms_times)));
     FinishedRecording {
         steps,
         total_ms,
@@ -261,17 +334,33 @@ mod tests {
     #[test]
     fn coalesces_identical_frames_and_snaps_deadzone() {
         let mut rec = MacroRecorder::new();
+        let t0 = Instant::now();
         // Leading idle inside +/-6 deadzone -> snapped to 127 and trimmed.
-        rec.push_report(&report(KeyMap::NONE, 121, 133, 0, 0));
-        rec.push_report(&report(KeyMap::NONE, 125, 128, 0, 0));
-        // Active input held for 3 ticks (60 ms) with tiny stick jitter inside +-6.
-        rec.push_report(&report(KeyMap::A, 122, 131, 0, 0));
-        rec.push_report(&report(KeyMap::A, 129, 124, 0, 0));
-        rec.push_report(&report(KeyMap::A, 127, 127, 0, 0));
+        rec.push_report_at(&report(KeyMap::NONE, 121, 133, 0, 0), t0);
+        rec.push_report_at(
+            &report(KeyMap::NONE, 125, 128, 0, 0),
+            t0 + Duration::from_millis(20),
+        );
+        // Active input held for 60 ms across 3 reports with tiny stick jitter inside +-6.
+        rec.push_report_at(
+            &report(KeyMap::A, 122, 131, 0, 0),
+            t0 + Duration::from_millis(40),
+        );
+        rec.push_report_at(
+            &report(KeyMap::A, 129, 124, 0, 0),
+            t0 + Duration::from_millis(60),
+        );
+        rec.push_report_at(
+            &report(KeyMap::A, 127, 127, 0, 0),
+            t0 + Duration::from_millis(80),
+        );
         // Trailing idle -> trimmed, replaced by 50 ms neutral release.
-        rec.push_report(&report(KeyMap::NONE, 127, 127, 0, 0));
+        rec.push_report_at(
+            &report(KeyMap::NONE, 127, 127, 0, 0),
+            t0 + Duration::from_millis(100),
+        );
 
-        let finished = rec.finish();
+        let finished = rec.finish_at(t0 + Duration::from_millis(120));
         assert!(!finished.quantized);
         assert_eq!(finished.steps.len(), 2);
         assert_eq!(finished.steps[0].ms_times, 60);
@@ -283,12 +372,68 @@ mod tests {
     }
 
     #[test]
+    fn measures_real_elapsed_milliseconds_and_preserves_burst_frames() {
+        let mut rec = MacroRecorder::new();
+        let t0 = Instant::now();
+        rec.push_report_at(&report(KeyMap::A, 127, 127, 0, 0), t0);
+        // Same-timestamp burst (0 ms delta) is clamped to 1 ms instead of dropped.
+        rec.push_report_at(&report(KeyMap::B, 127, 127, 0, 0), t0);
+        // B held for 37 ms, then X held for 63 ms, then released.
+        rec.push_report_at(
+            &report(KeyMap::X, 127, 127, 0, 0),
+            t0 + Duration::from_millis(37),
+        );
+        rec.push_report_at(
+            &report(KeyMap::NONE, 127, 127, 0, 0),
+            t0 + Duration::from_millis(100),
+        );
+
+        let finished = rec.finish_at(t0 + Duration::from_millis(120));
+        assert!(!finished.quantized);
+        assert_eq!(finished.steps.len(), 4);
+        assert_eq!(finished.steps[0].keys, KeyMap::A.bits() as u16);
+        assert_eq!(finished.steps[0].ms_times, 1);
+        assert_eq!(finished.steps[1].keys, KeyMap::B.bits() as u16);
+        assert_eq!(finished.steps[1].ms_times, 37);
+        assert_eq!(finished.steps[2].keys, KeyMap::X.bits() as u16);
+        assert_eq!(finished.steps[2].ms_times, 63);
+        assert_eq!(finished.steps[3], MacroStep::neutral(TRAILING_NEUTRAL_MS));
+        assert_eq!(finished.total_ms, 1 + 37 + 63 + 50);
+    }
+
+    #[test]
+    fn splits_long_hold_exceeding_u16_max_safely() {
+        let mut rec = MacroRecorder::new();
+        let t0 = Instant::now();
+        rec.push_report_at(&report(KeyMap::A, 127, 127, 0, 0), t0);
+        rec.push_report_at(
+            &report(KeyMap::NONE, 127, 127, 0, 0),
+            t0 + Duration::from_millis(70_000),
+        );
+
+        let finished = rec.finish_at(t0 + Duration::from_millis(70_020));
+        assert!(!finished.quantized);
+        assert_eq!(finished.steps.len(), 3);
+        assert_eq!(finished.steps[0].ms_times, u16::MAX);
+        assert_eq!(
+            finished.steps[1].ms_times,
+            (70_000u32 - u32::from(u16::MAX)) as u16
+        );
+        assert_eq!(finished.steps[2], MacroStep::neutral(TRAILING_NEUTRAL_MS));
+        assert_eq!(finished.total_ms, 70_000 + u32::from(TRAILING_NEUTRAL_MS));
+    }
+
+    #[test]
     fn empty_when_only_idle_frames_recorded() {
         let mut rec = MacroRecorder::new();
-        rec.push_report(&report(KeyMap::NONE, 127, 127, 0, 0));
-        rec.push_report(&report(KeyMap::NONE, 130, 125, 0, 0));
+        let t0 = Instant::now();
+        rec.push_report_at(&report(KeyMap::NONE, 127, 127, 0, 0), t0);
+        rec.push_report_at(
+            &report(KeyMap::NONE, 130, 125, 0, 0),
+            t0 + Duration::from_millis(25),
+        );
 
-        let finished = rec.finish();
+        let finished = rec.finish_at(t0 + Duration::from_millis(50));
         assert!(finished.steps.is_empty());
         assert_eq!(finished.total_ms, 0);
         assert!(!finished.quantized);
@@ -297,19 +442,45 @@ mod tests {
     #[test]
     fn quantizes_over_200_steps_preserving_trailing_neutral() {
         let mut rec = MacroRecorder::new();
+        let t0 = Instant::now();
         // 240 steps varying left_x by 1 (0..240)
-        for i in 0..240u16 {
-            let lx = (i % 120) as u8; // 0..119 (outside deadzone for most)
-            rec.push_report(&report(KeyMap::B, lx, 127, 0, 0));
+        for i in 0..240u64 {
+            let lx = (i % 120) as u8;
+            rec.push_report_at(
+                &report(KeyMap::B, lx, 127, 0, 0),
+                t0 + Duration::from_millis(i * 15),
+            );
         }
         assert!(rec.step_count() > MAX_MACRO_STEPS);
 
-        let finished = rec.finish();
+        let finished = rec.finish_at(t0 + Duration::from_millis(240 * 15));
         assert!(finished.quantized);
         assert!(finished.steps.len() <= MAX_MACRO_STEPS);
         assert_eq!(
             finished.steps.last().copied(),
             Some(MacroStep::neutral(TRAILING_NEUTRAL_MS))
         );
+    }
+
+    #[test]
+    fn fallback_merges_over_200_button_transitions_without_axes() {
+        let mut rec = MacroRecorder::new();
+        let t0 = Instant::now();
+        // 230 alternating A / B transitions cannot be reduced by axis quantization alone.
+        for i in 0..230u64 {
+            let key = if i % 2 == 0 { KeyMap::A } else { KeyMap::B };
+            rec.push_report_at(
+                &report(key, 127, 127, 0, 0),
+                t0 + Duration::from_millis(i * 10),
+            );
+        }
+        let finished = rec.finish_at(t0 + Duration::from_millis(230 * 10));
+        assert!(finished.quantized);
+        assert!(finished.steps.len() <= MAX_MACRO_STEPS);
+        assert_eq!(
+            finished.steps.last().copied(),
+            Some(MacroStep::neutral(TRAILING_NEUTRAL_MS))
+        );
+        assert!(finished.steps.iter().all(|s| s.ms_times > 0));
     }
 }

@@ -5,6 +5,7 @@ const RAW = import.meta.glob(
     "../src-tauri/tauri.conf.json",
     "../src-tauri/src/lib.rs",
     "./shell/TopBar.tsx",
+    "./**/*.{ts,tsx}",
   ],
   { query: "?raw", import: "default", eager: true },
 ) as Record<string, string>;
@@ -41,5 +42,15 @@ describe("アプリ名の三重管理", () => {
   it("上部バーは書き込み対応版（VOCAB.writeCapable）を示す", () => {
     expect(TOP_BAR).toContain("VOCAB.writeCapable");
     expect(TOP_BAR).not.toContain("開発版（読み取り専用）");
+  });
+
+  it("実装ファイルに非推奨表記「書込」が残っていない", () => {
+    const uiFiles = Object.entries(RAW).filter(
+      ([path]) => path.startsWith("./") && !/\.test\.tsx?$/.test(path),
+    );
+    expect(uiFiles.length).toBeGreaterThan(0);
+    for (const [path, source] of uiFiles) {
+      expect(source, `deprecated term 書込 in ${path}`).not.toContain("書込");
+    }
   });
 });

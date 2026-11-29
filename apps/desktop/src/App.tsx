@@ -7,6 +7,7 @@ import {
   countProfileChanges,
   effectiveProfileLed,
   macroStepDtosToUi,
+  mergeWrittenConfigSection,
   slotSummaryToUiProfile,
   uiMacroToExportRequest,
   uiMacroToWriteRequest,
@@ -77,6 +78,21 @@ function nowTimeStr(): string {
     .join(":");
 }
 
+function cloneMacro(m: UiMacro): UiMacro {
+  return {
+    ...m,
+    steps: m.steps.map((s) => ({ ...s, keys: [...s.keys] })),
+  };
+}
+
+function normalizeCurSlot(state: DeviceStateDto): number | null {
+  return state.config.curSlot !== null &&
+    state.config.curSlot >= 0 &&
+    state.config.curSlot <= 2
+    ? state.config.curSlot
+    : null;
+}
+
 function cloneProfiles(list: readonly UiProfile[]): UiProfile[] {
   return list.map((p) => ({
     ...p,
@@ -89,10 +105,7 @@ function cloneProfiles(list: readonly UiProfile[]): UiProfile[] {
       selectedLedIndices: [...p.led.selectedLedIndices],
       colors24: [...p.led.colors24],
     },
-    macros: p.macros.map((m) => ({
-      ...m,
-      steps: m.steps.map((s) => ({ ...s, keys: [...s.keys] })),
-    })),
+    macros: p.macros.map(cloneMacro),
   }));
 }
 
@@ -131,7 +144,8 @@ export function App() {
   const [profiles, setProfiles] = useState<UiProfile[]>(() => createDemoProfiles());
   const [savedProfiles, setSavedProfiles] = useState<UiProfile[]>(() => createDemoProfiles());
   const [activeSlotIndex, setActiveSlotIndex] = useState(0);
-  const [curSlot, setCurSlot] = useState(0);
+  const [curSlot, setCurSlot] = useState<number | null>(0);
+  const [curSlotRaw, setCurSlotRaw] = useState<number>(0);
 
   const [macroLibrary, setMacroLibrary] = useState<MacroLibraryItem[]>(INITIAL_DEMO_MACRO_LIBRARY);
   const [uiLogs, setUiLogs] = useState<LogEntryDto[]>(INITIAL_DEMO_LOGS);
@@ -261,19 +275,81 @@ export function App() {
 
   const applyDeviceState = useCallback((state: DeviceStateDto) => {
     setDeviceState(state);
+    const nextCur = normalizeCurSlot(state);
+    setCurSlot(nextCur);
+    setCurSlotRaw(state.config.curSlotRaw);
     if (state.slots.length > 0) {
       const mapped = state.slots.map(slotSummaryToUiProfile);
       setProfiles(mapped);
       setSavedProfiles(cloneProfiles(mapped));
-      const nextCur =
-        state.config.curSlot !== null && state.config.curSlot >= 0 && state.config.curSlot <= 2
-          ? state.config.curSlot
-          : state.config.curSlotRaw === 4
-            ? 4
-            : 0;
-      setCurSlot(nextCur);
-      setActiveSlotIndex(nextCur <= 2 ? nextCur : 0);
+      setActiveSlotIndex(nextCur !== null ? nextCur : 0);
     }
+  }, []);
+
+  const applyConfigWriteState = useCallback(
+    (state: DeviceStateDto, slotIndex: number, section: ConfigWriteSection) => {
+      setDeviceState(state);
+      setCurSlot(normalizeCurSlot(state));
+      setCurSlotRaw(state.config.curSlotRaw);
+      const slotDto = state.slots[slotIndex];
+      if (!slotDto) return;
+      const incoming = slotSummaryToUiProfile(slotDto);
+      setProfiles((prev) =>
+        prev.map((p, idx) =>
+          idx === slotIndex ? mergeWrittenConfigSection(p, incoming, section) : p,
+        ),
+      );
+      setSavedProfiles((prev) =>
+        prev.map((p, idx) =>
+          idx === slotIndex ? mergeWrittenConfigSection(p, incoming, section) : p,
+        ),
+      );
+    },
+    [],
+  );
+
+  const applyMacroWriteState = useCallback(
+    (state: DeviceStateDto, slotIndex: number, macroIndex: number) => {
+      setDeviceState(state);
+      setCurSlot(normalizeCurSlot(state));
+      setCurSlotRaw(state.config.curSlotRaw);
+      const slotDto = state.slots[slotIndex];
+      if (!slotDto) return;
+      const incomingMacro = slotSummaryToUiProfile(slotDto).macros[macroIndex];
+      if (!incomingMacro) return;
+      setProfiles((prev) =>
+        prev.map((p, idx) =>
+          idx === slotIndex
+            ? {
+                ...p,
+                macros: p.macros.map((m, mIdx) =>
+                  mIdx === macroIndex ? cloneMacro(incomingMacro) : m,
+                ),
+              }
+            : p,
+        ),
+      );
+      setSavedProfiles((prev) =>
+        prev.map((p, idx) =>
+          idx === slotIndex
+            ? {
+                ...p,
+                macros: p.macros.map((m, mIdx) =>
+                  mIdx === macroIndex ? cloneMacro(incomingMacro) : m,
+                ),
+              }
+            : p,
+        ),
+      );
+    },
+    [],
+  );
+
+  const applySwitchProfileState = useCallback((state: DeviceStateDto, targetSlot: number) => {
+    setDeviceState(state);
+    setCurSlot(normalizeCurSlot(state));
+    setCurSlotRaw(state.config.curSlotRaw);
+    setActiveSlotIndex(targetSlot);
   }, []);
 
   const refreshBackups = useCallback(async () => {
@@ -426,6 +502,7 @@ export function App() {
     async (slotIdx: number) => {
       if (isPreview) {
         setCurSlot(slotIdx);
+        setCurSlotRaw(slotIdx);
         setActiveSlotIndex(slotIdx);
         notify("success", `P${slotIdx + 1} へ切り替えました（デモ）`);
         return;
@@ -435,7 +512,7 @@ export function App() {
       setActionError(null);
       try {
         const state = await bleSwitchProfile(slotIdx);
-        applyDeviceState(state);
+        applySwitchProfileState(state, slotIdx);
         appendUiLog("info", `プロファイルを P${slotIdx + 1} へ切り替えました (0x0015)`);
         notify("success", `プロファイル P${slotIdx + 1} へ切り替えました`);
       } catch (err) {
@@ -447,7 +524,7 @@ export function App() {
         setSwitchingSlot(null);
       }
     },
-    [isPreview, recording, writing, applyDeviceState, appendUiLog, notify],
+    [isPreview, recording, writing, applySwitchProfileState, appendUiLog, notify],
   );
 
   const handleWriteConfig = useCallback(
@@ -455,7 +532,11 @@ export function App() {
       const targetProfile = profiles[slotIndex];
       if (!targetProfile) return;
       if (isPreview) {
-        setSavedProfiles(cloneProfiles(profiles));
+        setSavedProfiles((prev) =>
+          prev.map((p, idx) =>
+            idx === slotIndex ? mergeWrittenConfigSection(p, targetProfile, section) : p,
+          ),
+        );
         notify("success", `P${slotIndex + 1} の変更を反映しました（デモ）`);
         return;
       }
@@ -473,7 +554,7 @@ export function App() {
           section,
         );
         const state = await bleWriteConfig(req);
-        applyDeviceState(state);
+        applyConfigWriteState(state, slotIndex, section);
         appendUiLog("info", `P${slotIndex + 1} の 2768 B 設定を書き込みました`);
         notify("success", `P${slotIndex + 1} の設定を書き込みました`);
         void refreshBackups();
@@ -486,7 +567,17 @@ export function App() {
         setWriting(false);
       }
     },
-    [profiles, savedProfiles, isPreview, recording, writing, applyDeviceState, appendUiLog, notify, refreshBackups],
+    [
+      profiles,
+      savedProfiles,
+      isPreview,
+      recording,
+      writing,
+      applyConfigWriteState,
+      appendUiLog,
+      notify,
+      refreshBackups,
+    ],
   );
 
   const handleStartMacroRecording = useCallback(async () => {
@@ -564,7 +655,18 @@ export function App() {
   const handleWriteMacro = useCallback(
     async (slotIndex: number, macroIndex: number, macro: UiMacro) => {
       if (isPreview) {
-        setSavedProfiles(cloneProfiles(profiles));
+        setSavedProfiles((prev) =>
+          prev.map((p, idx) =>
+            idx === slotIndex
+              ? {
+                  ...p,
+                  macros: p.macros.map((m, mIdx) =>
+                    mIdx === macroIndex ? cloneMacro(macro) : m,
+                  ),
+                }
+              : p,
+          ),
+        );
         notify("success", `M${macroIndex + 1} を書き込みました（デモ）`);
         return;
       }
@@ -574,7 +676,7 @@ export function App() {
       try {
         const req = uiMacroToWriteRequest(slotIndex, macroIndex, macro);
         const state = await bleWriteMacro(req);
-        applyDeviceState(state);
+        applyMacroWriteState(state, slotIndex, macroIndex);
         appendUiLog("info", `P${slotIndex + 1} M${macroIndex + 1} マクロを書き込みました`);
         notify("success", `マクロ P${slotIndex + 1} M${macroIndex + 1} を書き込みました`);
         void refreshBackups();
@@ -587,7 +689,7 @@ export function App() {
         setWriting(false);
       }
     },
-    [profiles, isPreview, recording, writing, applyDeviceState, appendUiLog, notify, refreshBackups],
+    [isPreview, recording, writing, applyMacroWriteState, appendUiLog, notify, refreshBackups],
   );
 
   const handleRestoreBackup = useCallback(
@@ -761,6 +863,7 @@ export function App() {
                   profiles={profiles}
                   activeSlotIndex={activeSlotIndex}
                   curSlot={curSlot}
+                  curSlotRaw={curSlotRaw}
                   readingState={readingState}
                   onSelectSlot={setActiveSlotIndex}
                   onReadState={handleReadState}
@@ -782,7 +885,7 @@ export function App() {
                   curSlot={curSlot}
                   onSelectSlot={setActiveSlotIndex}
                   onUpdateProfile={handleUpdateProfile}
-                  onCycleProfile={() => handleSwitchProfile((curSlot + 1) % 3)}
+                  onCycleProfile={() => handleSwitchProfile(curSlot === null ? 0 : (curSlot + 1) % 3)}
                   onOpenMacros={() => setActiveView("macros")}
                   onSwitchProfile={handleSwitchProfile}
                   onWriteConfig={handleWriteConfig}

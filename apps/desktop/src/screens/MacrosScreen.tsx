@@ -16,6 +16,7 @@ import {
   decodeMacroShareCode,
   encodeMacroShareCode,
   macroStepDtosToUi,
+  normalizeWireRole,
   roleLabel,
   serializeMacroToml,
   type UiMacro,
@@ -51,6 +52,7 @@ export interface MacrosScreenProps {
 }
 
 const TRIGGER_OPTIONS = ["none", "PL", "PR", "L4", "R4", "L3", "R3"] as const;
+const MAX_IMPORT_FILE_BYTES = 256 * 1024;
 
 type ShareFormat = "share" | "json" | "toml";
 
@@ -259,7 +261,10 @@ export function MacrosScreen({
           name: dto.name,
           cycles: dto.cyclesNum,
           intervalMs: dto.intervalMs,
-          trigger: dto.triggerName === "None" ? "none" : dto.triggerName,
+          trigger:
+            dto.triggerName === "None" || dto.triggerName === "0xFFFFFFFF"
+              ? "none"
+              : normalizeWireRole(dto.triggerName, ""),
           steps: macroStepDtosToUi(dto.steps),
         }));
         onNotify("success", `M${macro.id} へ「${dto.name}」を取り込みました`);
@@ -302,6 +307,12 @@ export function MacrosScreen({
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      const msg = "ファイルサイズが大きすぎます（上限 256 KiB）。";
+      setImportError(msg);
+      onNotify("danger", "マクロの取り込みに失敗しました", msg);
+      return;
+    }
     const text = await file.text();
     await applyImportedText(text);
   };
